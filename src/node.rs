@@ -134,6 +134,7 @@ struct RawState {
     /// Their UDP endpoint before they went raw, to try again.
     last_udp: HashMap<NodeId, SocketAddr>,
     /// Opening the sockets failed (no CAP_NET_RAW): not tried again.
+    #[cfg(target_os = "linux")]
     failed: bool,
     /// Peers we told the log about: raw probes get no answer (the firewall hint).
     hinted: std::collections::HashSet<NodeId>,
@@ -143,6 +144,7 @@ struct RawState {
 }
 
 /// Raw probes to a peer without an answer this long make the log suggest a firewall rule.
+#[cfg(target_os = "linux")]
 const RAW_HINT_AFTER: Duration = Duration::from_secs(30);
 
 type EpochPsk = (u32, [u8; 32]);

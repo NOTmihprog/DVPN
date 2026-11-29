@@ -124,16 +124,18 @@ pub async fn start(mut conf: Config, dir: &Path, opts: Options) -> anyhow::Resul
         }
     }
 
-    if !conf.raw.udp && !(cfg!(target_os = "linux") && conf.raw.raw()) {
+    let raw_possible = cfg!(target_os = "linux") && conf.raw.raw();
+    if !conf.raw.udp && !raw_possible {
         bail!("[transport] kinds: without \"udp\" only raw IP is left, and raw IP is for Linux only");
     }
-    let transport = crate::transport::Transport::new_protected(conf.peer.bind_addr, conf.peer.port_range, opts.protect)
-        .await
-        .context("peer socket")?;
-    transport.set_udp(conf.raw.udp);
-    if !conf.raw.udp {
-        log::info!("Peer | UDP is off ([transport] kinds): raw IP only");
-    }
+    let transport = if conf.raw.udp {
+        crate::transport::Transport::new_protected(conf.peer.bind_addr, conf.peer.port_range, opts.protect)
+            .await
+            .context("peer socket")?
+    } else {
+        log::info!("Peer | UDP is off ([transport] kinds): no UDP socket, raw IP only");
+        crate::transport::Transport::raw_only()
+    };
     if let Ok(a) = transport.local_addr() {
         log::info!("Peer | Listen address: {a}");
     }

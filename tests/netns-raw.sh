@@ -167,7 +167,11 @@ sed 's/\x1b\[[0-9;]*m//g' node-a.log | grep -Eq "peer d\(.* at new endpoint (esp
     || fail "a does not reach d over raw IP"
 n=$(nsx d nft list counter inet count udp_out | awk '/packets/ {print $2}')
 [ "$n" -eq 0 ] || fail "d sent $n UDP packets with UDP off"
-ok "d with UDP off: tracker over $(grep -Eo 'connected via [a-z0-9:]+' node-d.log | head -n1 | cut -d' ' -f3), peers over raw IP, 0 UDP packets"
+# no UDP socket outside: none on the wan address or a wildcard one (the local API and the DNS
+# server on the tunnel address are not the transport)
+nsx d ss -Huan | awk '{print $4}' | grep -Eq '^(\*|0\.0\.0\.0|\[::\]|203\.0\.113\.30):' \
+    && fail "d has a UDP socket: $(nsx d ss -Huan)"
+ok "d with UDP off: tracker over $(grep -Eo 'connected via [a-z0-9:]+' node-d.log | head -n1 | cut -d' ' -f3), peers over raw IP, 0 UDP packets, no UDP socket"
 
 # A loses UDP to the tracker: after the tracker session times out it comes back over raw IP
 nsx a nft -f - <<'NFT'

@@ -10,7 +10,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use arc_swap::ArcSwap;
 use rand::RngExt;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
@@ -245,7 +244,8 @@ impl std::fmt::Display for Endpoint {
 }
 
 pub struct Transport {
-    sock: ArcSwap<UdpSocket>,
+    /// None: `[transport] kinds` without "udp", no UDP socket at all (`raw_only`).
+    sock: arc_swap::ArcSwapOption<UdpSocket>,
     families: Families,
     rebound: Notify,
     bind_addr: IpAddr,
@@ -273,6 +273,24 @@ impl Transport {
         Self::new_protected(bind_addr, port_range, None).await
     }
 
+    /// Without a UDP socket: the node uses raw IP only (`[transport] kinds` without "udp"). No
+    /// port is taken, nothing is sent or received over UDP.
+    pub fn raw_only() -> Arc<Self> {
+        Arc::new(Transport {
+            sock: arc_swap::ArcSwapOption::empty(),
+            families: Families { v4: true, v6: true },
+            rebound: Notify::new(),
+            bind_addr: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            port_range: (0, 0),
+            protect: None,
+            #[cfg(windows)]
+            pinned: std::sync::Mutex::new([0, 0]),
+            #[cfg(target_os = "linux")]
+            raw: arc_swap::ArcSwapOption::empty(),
+            udp_off: std::sync::atomic::AtomicBool::new(true),
+        })
+    }
+
     /// Like `new`, with every socket (also after `change_port`) passed through `protect`.
     pub async fn new_protected(
         bind_addr: IpAddr,
@@ -286,7 +304,7 @@ impl Transport {
                 Ok((sock, families)) => {
                     protect_socket(&sock, protect.as_ref())?;
                     return Ok(Arc::new(Transport {
-                        sock: ArcSwap::from_pointee(sock),
+                        sock: arc_swap::ArcSwapOption::from_pointee(sock),
                         families,
                         rebound: Notify::new(),
                         bind_addr,
@@ -339,11 +357,14 @@ impl Transport {
     }
 
     pub fn can_change_port(&self) -> bool {
-        self.port_range.0 != self.port_range.1
+        self.port_range.0 != self.port_range.1 && self.sock.load().is_some()
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.sock.load().local_addr()
+        match self.sock.load().as_ref() {
+            Some(s) => s.local_addr(),
+            None => Err(io::Error::other("no UDP socket (raw IP only)")),
+        }
     }
 
     pub async fn send_to(&self, buf: &[u8], to: impl Into<Endpoint>) {
@@ -364,7 +385,7 @@ impl Transport {
             log::trace!("Transport | {addr} not reachable from this socket");
             return;
         };
-        let sock = self.sock.load_full();
+        let Some(sock) = self.sock.load_full() else { return };
         if let Err(e) = sock.send_to(buf, to).await {
             log::debug!("Transport | send to {addr} error: {e}");
         }
@@ -373,7 +394,10 @@ impl Transport {
     /// Receives from whichever socket is current, switching over when it gets rebound.
     pub async fn recv_from(&self, buf: &mut [u8]) -> (usize, SocketAddr) {
         loop {
-            let sock = self.sock.load_full();
+            let Some(sock) = self.sock.load_full() else {
+                // no UDP socket: nothing ever comes
+                return std::future::pending().await;
+            };
             tokio::select! {
                 r = sock.recv_from(buf) => match r {
                     Ok((n, from)) => return (n, normalize(from)),
@@ -396,7 +420,9 @@ impl Transport {
         let mut p = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
         if *p != interfaces {
             *p = interfaces;
-            self.pin_socket(&self.sock.load(), interfaces);
+            if let Some(s) = self.sock.load_full() {
+                self.pin_socket(&s, interfaces);
+            }
             log::info!(
                 "Transport | own packets out of interface IPv4 {}, IPv6 {} (0: any)",
                 interfaces[0],
@@ -420,6 +446,9 @@ impl Transport {
     }
 
     pub async fn change_port(&self) {
+        if self.sock.load().is_none() {
+            return;
+        }
         let mut failures: u32 = 0;
         loop {
             let port = random_port(self.port_range);
@@ -429,7 +458,7 @@ impl Transport {
                 Ok((sock, _)) => {
                     #[cfg(windows)]
                     self.pin_socket(&sock, *self.pinned.lock().unwrap_or_else(|e| e.into_inner()));
-                    self.sock.store(Arc::new(sock));
+                    self.sock.store(Some(Arc::new(sock)));
                     self.rebound.notify_waiters();
                     log::warn!("Transport | Port changed, new port {port}");
                     return;
