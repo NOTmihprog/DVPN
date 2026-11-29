@@ -1170,6 +1170,47 @@ impl Node {
         }
     }
 
+    /// Opens the raw IP sockets of `kinds` (once) and starts a receive loop on each. False if
+    /// none could be opened (no CAP_NET_RAW): the node stays on UDP.
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)] // the probe opens them (raw-ip-plan.md, stage 3)
+    pub(crate) fn open_raw(self: &Arc<Self>, kinds: &[crate::transport::RawKind]) -> bool {
+        if self.transport.raw().is_some() {
+            return true;
+        }
+        match crate::rawip::RawSockets::open(kinds) {
+            Ok(r) => {
+                let r = Arc::new(r);
+                self.transport.set_raw(Some(r.clone()));
+                for i in 0..r.len() {
+                    self.tasks.spawn(self.clone().raw_loop(r.clone(), i));
+                }
+                let kinds: Vec<String> = r.kinds().iter().map(|k| k.to_string()).collect();
+                log::info!("Raw IP | sockets open: {}", kinds.join(", "));
+                true
+            }
+            Err(e) => {
+                log::warn!("Raw IP | cannot open raw sockets (needs CAP_NET_RAW): {e}");
+                false
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn raw_loop(self: Arc<Self>, raw: Arc<crate::rawip::RawSockets>, i: usize) {
+        // room for the IPv4 header (up to 60 bytes) and the framing in front of the datagram
+        let mut buf = vec![0u8; MAX_DATAGRAM + 128];
+        loop {
+            match raw.recv(i, &mut buf).await {
+                Ok((range, kind, ip)) => self.handle_peer_packet(&mut buf[range], Endpoint::Raw(kind, ip)).await,
+                Err(e) => {
+                    log::debug!("Raw IP | recv error: {e}");
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+    }
+
     /// The peer proved its identity with a packet from `from`: that is where it is now
     /// (roaming, NAT port change). Unauthenticated packets never move an endpoint.
     fn roam(&self, peer: NodeId, from: Endpoint) {
@@ -1183,6 +1224,7 @@ impl Node {
         let storage = &self.storage;
         let len = packet.len();
         match self.links.receive(packet) {
+            None if matches!(from, Endpoint::Raw(..)) => self.metrics.dropped(crate::metrics::Drop::RawForeign),
             None => self.metrics.dropped(crate::metrics::Drop::Unreadable),
             Some(Received::Handshake { peer, cert, reply }) => {
                 self.metrics.handshake();

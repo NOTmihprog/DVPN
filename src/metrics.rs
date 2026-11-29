@@ -79,10 +79,13 @@ pub enum Drop {
     /// From a member, for a client of the API: the queue to the API is full (the client takes
     /// its packets too slowly).
     ApiQueue,
+    /// From the network over raw IP: not ours. Raw sockets get a copy of every packet of their
+    /// protocol on the host (other IPsec, GRE), so this is no error.
+    RawForeign,
 }
 
 impl Drop {
-    pub const ALL: [Drop; 12] = [
+    pub const ALL: [Drop; 13] = [
         Drop::NoRoute,
         Drop::NoSession,
         Drop::Unreachable,
@@ -95,6 +98,7 @@ impl Drop {
         Drop::NoWayOn,
         Drop::Acl,
         Drop::ApiQueue,
+        Drop::RawForeign,
     ];
 
     pub fn name(self) -> &'static str {
@@ -111,6 +115,7 @@ impl Drop {
             Drop::NoWayOn => "no_way_on",
             Drop::Acl => "acl",
             Drop::ApiQueue => "api_queue",
+            Drop::RawForeign => "raw_foreign",
         }
     }
 }

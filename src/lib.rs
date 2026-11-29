@@ -27,6 +27,8 @@ pub mod ops;
 pub mod packet;
 pub mod plan;
 pub mod proto;
+#[cfg(target_os = "linux")]
+pub mod rawip;
 pub mod replay;
 pub mod router;
 pub mod run;

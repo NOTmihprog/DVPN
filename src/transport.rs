@@ -47,7 +47,7 @@ const SOCKET_BUFFER: usize = 8 << 20;
 /// Sets both buffers to `SOCKET_BUFFER`. Plain SO_RCVBUF is capped by net.core.rmem_max
 /// (208 KB by default), so on Linux the *FORCE variants go first (they need CAP_NET_ADMIN,
 /// which a node has anyway).
-fn big_buffers(sock: &Socket) {
+pub(crate) fn big_buffers(sock: &Socket) {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         use std::os::fd::AsRawFd;
@@ -222,6 +222,9 @@ pub struct Transport {
     /// overlay takes the default route (`sysroute_win.rs`).
     #[cfg(windows)]
     pinned: std::sync::Mutex<[u32; 2]>,
+    /// Raw IP sockets (ESP, GRE, raw:N), once opened for a path where UDP does not get through.
+    #[cfg(target_os = "linux")]
+    raw: arc_swap::ArcSwapOption<crate::rawip::RawSockets>,
 }
 
 fn random_port(range: (u16, u16)) -> u16 {
@@ -256,6 +259,8 @@ impl Transport {
                         protect,
                         #[cfg(windows)]
                         pinned: std::sync::Mutex::new([0, 0]),
+                        #[cfg(target_os = "linux")]
+                        raw: arc_swap::ArcSwapOption::empty(),
                     }));
                 }
                 Err(e) if attempt == 0 && bind_addr == IpAddr::V6(Ipv6Addr::UNSPECIFIED) => {
@@ -273,6 +278,17 @@ impl Transport {
         self.protect.as_ref()
     }
 
+    /// The raw IP sockets, if opened.
+    #[cfg(target_os = "linux")]
+    pub fn raw(&self) -> Option<Arc<crate::rawip::RawSockets>> {
+        self.raw.load_full()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn set_raw(&self, raw: Option<Arc<crate::rawip::RawSockets>>) {
+        self.raw.store(raw);
+    }
+
     pub fn families(&self) -> Families {
         self.families
     }
@@ -288,8 +304,12 @@ impl Transport {
     pub async fn send_to(&self, buf: &[u8], to: impl Into<Endpoint>) {
         let addr = match to.into() {
             Endpoint::Udp(a) => a,
-            raw @ Endpoint::Raw(..) => {
-                log::trace!("Transport | no raw IP transport for {raw}");
+            Endpoint::Raw(kind, ip) => {
+                #[cfg(target_os = "linux")]
+                if let Some(r) = self.raw.load_full() {
+                    return r.send(kind, ip, buf).await;
+                }
+                log::trace!("Transport | no raw IP transport for {kind} {ip}");
                 return;
             }
         };
