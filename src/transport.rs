@@ -313,6 +313,29 @@ fn change_port_backoff(failures: u32) -> Duration {
 
 /// Addresses of this host's interfaces worth telling peers about (PLAN §9.1): not loopback,
 /// not link-local IPv6 (needs a scope), not the overlay interface `tun_name`.
+/// IPv6 addresses not to hand out as candidates, from `/proc/net/if_inet6` (address, index,
+/// prefix, scope, flags, name): deprecated ones (preferred lifetime over, about to go: a
+/// temporary test address handed out made peers knock on it long after), not yet or never
+/// usable ones (DAD), and temporary privacy addresses (they rotate; the stable one stays).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn unusable_v6(table: &str) -> std::collections::HashSet<Ipv6Addr> {
+    const TEMPORARY: u32 = 0x01;
+    const DADFAILED: u32 = 0x08;
+    const DEPRECATED: u32 = 0x20;
+    const TENTATIVE: u32 = 0x40;
+    table
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            let (hex, flags) = (f.first()?, u32::from_str_radix(f.get(4)?, 16).ok()?);
+            if flags & (TEMPORARY | DADFAILED | DEPRECATED | TENTATIVE) == 0 {
+                return None;
+            }
+            Some(Ipv6Addr::from(u128::from_str_radix(hex, 16).ok()?))
+        })
+        .collect()
+}
+
 pub fn local_candidates(port: u16, families: Families, tun_name: Option<&str>) -> Vec<SocketAddr> {
     let Ok(ifs) = if_addrs::get_if_addrs() else { return Vec::new() };
     let mut out: Vec<SocketAddr> = ifs
@@ -325,6 +348,11 @@ pub fn local_candidates(port: u16, families: Families, tun_name: Option<&str>) -
         })
         .filter(|a| families.reaches(a))
         .collect();
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Ok(table) = std::fs::read_to_string("/proc/net/if_inet6") {
+        let skip = unusable_v6(&table);
+        out.retain(|a| !matches!(a.ip(), IpAddr::V6(ip) if skip.contains(&ip)));
+    }
     out.sort();
     out.dedup();
     out
@@ -363,6 +391,27 @@ mod tests {
         let refuse: Protect = Arc::new(|_| false);
         assert!(Transport::new_protected(lo, (0, 0), Some(refuse)).await.is_err());
         assert!(Transport::new(lo, (0, 0)).await.unwrap().protector().is_none());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn deprecated_and_temporary_v6_are_not_candidates() {
+        let table = "\
+20010db8000000000000000000000020 02 40 00 80     eth0
+20010db8000000005f0f000000000006 02 80 00 20     eth0
+20010db800000000aaaabbbbccccdddd 02 40 00 01     eth0
+20010db8000000000000000000000021 02 40 00 c0     eth0
+20010db8000000000000000000000022 02 40 00 88     eth0
+fe800000000000000000000000000001 02 40 20 80     eth0
+";
+        let skip = unusable_v6(table);
+        let ip = |s: &str| s.parse::<Ipv6Addr>().unwrap();
+        assert!(!skip.contains(&ip("2001:db8::20")), "permanent stays");
+        assert!(!skip.contains(&ip("fe80::1")));
+        for gone in ["2001:db8::5f0f:0:0:6", "2001:db8::aaaa:bbbb:cccc:dddd", "2001:db8::21", "2001:db8::22"] {
+            assert!(skip.contains(&ip(gone)), "{gone}");
+        }
+        assert!(unusable_v6("garbage\n\n").is_empty());
     }
 
     #[test]
