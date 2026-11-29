@@ -164,6 +164,25 @@ impl std::fmt::Display for RawKind {
     }
 }
 
+impl std::str::FromStr for RawKind {
+    type Err = String;
+
+    /// `esp`, `esp:50`, `gre`, `gre:47`, `raw:253` (a protocol number is required for `raw`).
+    fn from_str(s: &str) -> Result<Self, String> {
+        let (name, num) = match s.trim().split_once(':') {
+            Some((n, p)) => (n, Some(p.parse::<u8>().map_err(|_| format!("{s}: bad protocol number"))?)),
+            None => (s.trim(), None),
+        };
+        match (name.to_ascii_lowercase().as_str(), num) {
+            ("esp", p) => Ok(RawKind::Esp(p.unwrap_or(50))),
+            ("gre", p) => Ok(RawKind::Gre(p.unwrap_or(47))),
+            ("raw", Some(p)) => Ok(RawKind::Plain(p)),
+            ("raw", None) => Err(format!("{s}: raw needs a protocol number, e.g. raw:253")),
+            _ => Err(format!("{s}: expected esp[:N], gre[:N] or raw:N")),
+        }
+    }
+}
+
 /// Where a peer is reached: a UDP address, or an IP address over a raw IP framing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Endpoint {
@@ -507,6 +526,18 @@ fe800000000000000000000000000001 02 40 20 80     eth0
             assert!(skip.contains(&ip(gone)), "{gone}");
         }
         assert!(unusable_v6("garbage\n\n").is_empty());
+    }
+
+    #[test]
+    fn raw_kinds_parse_and_print() {
+        for (s, k) in [("esp", RawKind::Esp(50)), ("gre", RawKind::Gre(47)), ("raw:253", RawKind::Plain(253)), ("esp:99", RawKind::Esp(99))] {
+            assert_eq!(s.parse::<RawKind>().unwrap(), k);
+            assert_eq!(k.to_string(), s);
+        }
+        assert_eq!("GRE:47".parse::<RawKind>().unwrap(), RawKind::Gre(47));
+        for bad in ["raw", "esp:300", "udp", ""] {
+            assert!(bad.parse::<RawKind>().is_err(), "{bad}");
+        }
     }
 
     #[test]

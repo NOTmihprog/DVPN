@@ -235,6 +235,7 @@ pub async fn start(mut conf: Config, dir: &Path, opts: Options) -> anyhow::Resul
             .map(|n| n.tun_name.clone()),
         tun_dns: external && dns.is_some(),
         config_path: conf.path().to_path_buf(),
+        raw: conf.raw.clone(),
         on_epoch: Box::new(move |epoch, psk| match Config::load(&dir2) {
             Ok(mut conf) => {
                 conf.set_group_epoch(&group_id, epoch, &psk);

@@ -70,6 +70,63 @@ pub struct PeerConfig {
     pub port_range: (u16, u16),
 }
 
+/// `[transport.raw]` (raw-ip-plan.md): raw IP paths (ESP, GRE, raw:N) to peers UDP does not
+/// reach. Linux only; on by default, the sockets are opened only once a peer needs them.
+#[derive(Clone, Debug)]
+pub struct RawConfig {
+    pub enabled: bool,
+    /// In the order they are tried.
+    pub kinds: Vec<crate::transport::RawKind>,
+    /// How long a peer goes without a session over UDP before raw paths are tried too.
+    pub probe_after: std::time::Duration,
+    /// How often a peer on a raw path is tried over UDP again.
+    pub udp_retry: std::time::Duration,
+}
+
+impl Default for RawConfig {
+    fn default() -> Self {
+        use crate::transport::RawKind;
+        RawConfig {
+            enabled: true,
+            kinds: vec![RawKind::Esp(50), RawKind::Gre(47), RawKind::Plain(253)],
+            probe_after: std::time::Duration::from_secs(8),
+            udp_retry: std::time::Duration::from_secs(600),
+        }
+    }
+}
+
+fn parse_raw(t: &Table) -> anyhow::Result<RawConfig> {
+    let mut c = RawConfig::default();
+    if let Some(v) = t.get("enabled") {
+        c.enabled = v.as_bool().ok_or_else(|| anyhow!("enabled: expected true or false"))?;
+    }
+    if let Some(v) = t.get("kinds") {
+        let a = v.as_array().ok_or_else(|| anyhow!("kinds: expected a list, e.g. [\"esp\", \"gre\", \"raw:253\"]"))?;
+        c.kinds = a
+            .iter()
+            .map(|k| k.as_str().ok_or_else(|| anyhow!("kinds: expected strings"))?.parse().map_err(|e| anyhow!("kinds: {e}")))
+            .collect::<anyhow::Result<_>>()?;
+        let mut seen = HashSet::new();
+        c.kinds.retain(|k| seen.insert(*k));
+    }
+    let secs = |key: &str, min: u64| -> anyhow::Result<Option<std::time::Duration>> {
+        match t.get(key) {
+            None => Ok(None),
+            Some(v) => match v.as_integer() {
+                Some(n) if n >= min as i64 => Ok(Some(std::time::Duration::from_secs(n as u64))),
+                _ => bail!("{key}: expected seconds, at least {min}"),
+            },
+        }
+    };
+    if let Some(d) = secs("probe_after", 1)? {
+        c.probe_after = d;
+    }
+    if let Some(d) = secs("udp_retry", 10)? {
+        c.udp_retry = d;
+    }
+    Ok(c)
+}
+
 pub struct NetConfig {
     pub tun_name: String,
     pub mtu: u16,
@@ -159,6 +216,8 @@ pub struct Config {
     pub dns: DnsConfig,
     pub peer: PeerConfig,
     pub net: Option<NetConfig>,
+    /// `[transport.raw]`.
+    pub raw: RawConfig,
     pub servers: Vec<ServerConfig>,
     pub log_level: LevelFilter,
     pub local_server_key: Option<[u8; 32]>,
@@ -1102,6 +1161,13 @@ impl Config {
         if section(&doc, "group").is_some() {
             log::warn!("[group] psk in {file} is ignored: create or join a group (dvpn group --help)");
         }
+        let raw = match section(&doc, "transport").and_then(|t| t.get("raw")) {
+            Some(item) => {
+                let t = item.as_table().ok_or_else(|| anyhow!("[transport.raw] is not a table in {file}"))?;
+                parse_raw(t).map_err(|e| anyhow!("[transport.raw] {e:#} in {file}"))?
+            }
+            None => RawConfig::default(),
+        };
         let api_token_all = match section(&doc, "api") {
             Some(t) => parse_api(t).map_err(|e| anyhow!("[api] {e:#} in {file}"))?,
             None => false,
@@ -1119,6 +1185,7 @@ impl Config {
             dns,
             peer,
             net,
+            raw,
             servers,
             log_level,
             local_server_key,

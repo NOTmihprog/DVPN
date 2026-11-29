@@ -61,6 +61,9 @@ jobs:
       # needs unprivileged user namespaces and /dev/net/tun on the runner
       - name: netns e2e
         run: tests/netns-e2e.sh
+      # raw IP paths (ESP, GRE, raw:N) when UDP between two nodes is cut
+      - name: netns raw IP
+        run: tests/netns-raw.sh
 
   # natively on the Windows runner (dvpn-ci-win: MSVC, rustup, Git, Node already there).
   # cmd, not PowerShell: each step is one command, and cargo's stderr is not an error

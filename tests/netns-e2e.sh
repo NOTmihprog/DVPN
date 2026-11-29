@@ -411,13 +411,17 @@ nsx b ip route flush table 445
 via_gw || fail "b's internet not through the gateway again"
 ok "exit for some sources only, and into a table of the system's"
 
-# A<->B must be a direct nat1 -> nat2 UDP flow (the tracker never forwards traffic).
+# A<->B must be a direct nat1 -> nat2 UDP flow (the tracker never forwards traffic). If the
+# blocks above broke the link, it may have come back over raw IP (ESP through both NATs) first
+# and moves to UDP at the next UDP retry (15 s after).
 nat2nat() { nsx nat1 nft list counter ip watch nat2nat | awk '/packets/ {print $2}'; }
-before=$(nat2nat)
-nsx a ping -c5 -i0.2 -W1 10.10.33.2 >/dev/null || fail "a -> b: packet loss"
-after=$(nat2nat)
-[ $((after - before)) -ge 5 ] || fail "a -> b is not a direct nat1 -> nat2 flow ($before -> $after packets)"
-ok "a -> b goes directly nat1 -> nat2 ($((after - before)) packets)"
+direct_udp() {
+    before=$(nat2nat)
+    nsx a ping -c5 -i0.2 -W1 10.10.33.2 >/dev/null || return 1
+    [ $(($(nat2nat) - before)) -ge 5 ]
+}
+wait_for 40 direct_udp || fail "a -> b is not a direct nat1 -> nat2 UDP flow ($(nat2nat) packets)"
+ok "a -> b goes directly nat1 -> nat2 (UDP)"
 
 # The overlay must be encrypted and masked: a marked ICMP payload must not show up on the
 # wan, peer datagrams must have no constant first byte, and equal pings must not give equal sizes.

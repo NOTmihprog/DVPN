@@ -30,6 +30,9 @@ use crate::transport::{Endpoint, Transport};
 
 /// While there is no session, a handshake is sent this often (it also punches NATs).
 const PUNCH_INTERVAL: Duration = Duration::from_secs(1);
+/// A peer that went over to a raw IP path is tried over UDP again this soon, then every
+/// `[transport.raw] udp_retry`.
+const RAW_FIRST_UDP_RETRY: Duration = Duration::from_secs(15);
 /// Retry interval for a rekey handshake while the old session still works.
 const REKEY_RETRY: Duration = Duration::from_secs(5);
 /// Keepalive pings go out at a random point of this range, so they have no fixed period (§4.4).
@@ -63,6 +66,15 @@ const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 /// After a psk epoch switch the old psk is still accepted this long, for nodes that learned
 /// about the switch late (PLAN §4.4). Longer than a session lives, so no session is cut short.
 const EPOCH_GRACE_MS: u64 = 10 * 60 * 1000;
+
+/// Whether two endpoints use the same transport (UDP, or the same raw kind).
+fn same_transport(a: &Endpoint, b: &Endpoint) -> bool {
+    match (a, b) {
+        (Endpoint::Udp(_), Endpoint::Udp(_)) => true,
+        (Endpoint::Raw(x, _), Endpoint::Raw(y, _)) => x == y,
+        _ => false,
+    }
+}
 
 /// A neighbour with a direct session, for diagnostics.
 pub struct DirectLink {
@@ -108,6 +120,21 @@ pub struct GroupCtx {
     pub forwards: Vec<crate::forward::Forward>,
     pub allow_remote: bool,
     pub config_path: std::path::PathBuf,
+    /// `[transport.raw]`.
+    pub raw: crate::config::RawConfig,
+}
+
+/// Raw IP paths (raw-ip-plan.md, stage 3).
+#[derive(Default)]
+struct RawState {
+    /// Peers without a session: since when handshakes go out to them, and how many.
+    trying: HashMap<NodeId, (Instant, u32)>,
+    /// Peers on a raw path: when UDP is tried again next.
+    udp_next: HashMap<NodeId, Instant>,
+    /// Their UDP endpoint before they went raw, to try again.
+    last_udp: HashMap<NodeId, SocketAddr>,
+    /// Opening the sockets failed (no CAP_NET_RAW): not tried again.
+    failed: bool,
 }
 
 type EpochPsk = (u32, [u8; 32]);
@@ -241,6 +268,7 @@ pub struct Node {
     psk: parking_lot::Mutex<(EpochPsk, Option<(EpochPsk, u64)>)>,
     /// Last psk epoch we warned about not having a key for.
     epoch_warned: std::sync::atomic::AtomicU32,
+    raw: parking_lot::Mutex<RawState>,
 }
 
 impl Node {
@@ -293,6 +321,7 @@ impl Node {
             cert: parking_lot::RwLock::new(group.cert.clone()),
             psk: parking_lot::Mutex::new(((group.epoch, group.psk), None)),
             epoch_warned: std::sync::atomic::AtomicU32::new(0),
+            raw: Default::default(),
             group,
             peer_certs: parking_lot::Mutex::new(HashMap::new()),
             ckr: arc_swap::ArcSwap::from_pointee(CkrTable::default()),
@@ -864,7 +893,8 @@ impl Node {
     /// the endpoint (`roam`), copies arriving elsewhere are dropped as replays.
     async fn handshake(&self, peer: NodeId, min_interval: Duration) {
         let mut targets: Vec<Endpoint> = self.storage.route_by_id(&peer).map(|r| r.endpoint).into_iter().collect();
-        if self.links.current(&peer).is_none() {
+        let session = self.links.current(&peer).is_some();
+        if !session {
             let fam = self.transport.families();
             for c in self.candidates.lock().get(&peer).into_iter().flatten() {
                 if fam.reaches(c) && !targets.contains(&Endpoint::Udp(*c)) {
@@ -876,7 +906,105 @@ impl Node {
             return;
         }
         if let Some(packets) = self.links.initiate(peer, min_interval) {
+            if !session {
+                let raw = self.raw_targets(&peer, &targets);
+                let n = {
+                    let mut st = self.raw.lock();
+                    let t = st.trying.entry(peer).or_insert((Instant::now(), 0));
+                    t.1 += 1;
+                    t.1
+                };
+                // UDP and raw paths take turns: a copy of the same handshake that arrives over
+                // UDP first would make the reply go back over UDP, which may be the way that
+                // is cut, and the raw copy would be dropped as a replay
+                if !raw.is_empty() && n % 2 == 1 {
+                    targets = raw;
+                }
+            }
             log::debug!("Link | handshake to {} at {targets:?}", node(peer));
+            for t in &targets {
+                for p in &packets {
+                    self.transport.send_to(p, *t).await;
+                }
+            }
+        }
+    }
+
+    /// Raw IP paths to try for `peer` besides `targets` (its UDP ones): every kind to each of
+    /// their hosts, once the peer has gone `probe_after` without a session and the sockets are
+    /// open (`raw_tick`).
+    fn raw_targets(&self, peer: &NodeId, targets: &[Endpoint]) -> Vec<Endpoint> {
+        #[cfg(target_os = "linux")]
+        if let Some(r) = self.transport.raw() {
+            let due = self.raw.lock().trying.get(peer).is_some_and(|(t, _)| t.elapsed() >= self.group.raw.probe_after);
+            if !due {
+                return Vec::new();
+            }
+            let mut ips: Vec<IpAddr> = Vec::new();
+            for t in targets {
+                if !ips.contains(&t.ip()) {
+                    ips.push(t.ip());
+                }
+            }
+            ips.sort_by_key(|ip| ip.is_ipv4()); // IPv6 first, as for UDP
+            let kinds = r.kinds();
+            return ips.iter().flat_map(|ip| kinds.iter().map(|k| Endpoint::Raw(*k, *ip))).collect();
+        }
+        let _ = (peer, targets);
+        Vec::new()
+    }
+
+    /// Raw IP for one peer, from the link loop: opens the sockets once a peer without a session
+    /// needs them, forgets probes of peers that have one, and tries UDP again now and then for
+    /// peers on a raw path.
+    async fn raw_tick(self: &Arc<Self>, id: NodeId, has_session: bool) {
+        if !has_session {
+            #[cfg(target_os = "linux")]
+            {
+                let due = self.group.raw.enabled
+                    && self.transport.raw().is_none()
+                    && !self.raw.lock().failed
+                    && self.raw.lock().trying.get(&id).is_some_and(|(t, _)| t.elapsed() >= self.group.raw.probe_after);
+                if due && !self.open_raw(&self.group.raw.kinds) {
+                    self.raw.lock().failed = true;
+                }
+            }
+            return;
+        }
+        self.raw.lock().trying.remove(&id);
+        if !matches!(self.storage.endpoint(&id), Some(Endpoint::Raw(..))) {
+            self.raw.lock().udp_next.remove(&id);
+            return;
+        }
+        let due = {
+            let mut st = self.raw.lock();
+            // the first time soon: UDP and raw probes take turns, so where both work raw may
+            // have answered first; UDP is preferred
+            let retry = self.group.raw.udp_retry;
+            let next = st.udp_next.entry(id).or_insert_with(|| Instant::now() + RAW_FIRST_UDP_RETRY.min(retry));
+            if Instant::now() >= *next {
+                *next = Instant::now() + retry;
+                true
+            } else {
+                false
+            }
+        };
+        if !due {
+            return;
+        }
+        // a new handshake over UDP only: if it gets an answer, the session moves there (roam)
+        let mut targets: Vec<SocketAddr> = self.raw.lock().last_udp.get(&id).copied().into_iter().collect();
+        let fam = self.transport.families();
+        for c in self.candidates.lock().get(&id).into_iter().flatten() {
+            if fam.reaches(c) && !targets.contains(c) {
+                targets.push(*c);
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        if let Some(packets) = self.links.initiate(id, Duration::ZERO) {
+            log::debug!("Link | {} is on a raw path, trying UDP at {targets:?}", node(id));
             for t in &targets {
                 for p in &packets {
                     self.transport.send_to(p, *t).await;
@@ -1018,9 +1146,13 @@ impl Node {
                     log::info!("Link | peer {} timed out, endpoint dropped", node(id));
                     self.storage.del_endpoint(&id);
                     self.links.drop_peer(&id);
+                    let mut st = self.raw.lock();
+                    st.trying.remove(&id);
+                    st.udp_next.remove(&id);
                     continue;
                 }
                 let has_session = self.links.current(&id).is_some();
+                self.raw_tick(id, has_session).await;
                 // static peers without a session are tried by static_loop, with backoff
                 let static_pending = !has_session && self.group.statics.iter().any(|s| s.key == id);
                 if self.links.needs_handshake(&id) && !static_pending {
@@ -1173,7 +1305,6 @@ impl Node {
     /// Opens the raw IP sockets of `kinds` (once) and starts a receive loop on each. False if
     /// none could be opened (no CAP_NET_RAW): the node stays on UDP.
     #[cfg(target_os = "linux")]
-    #[allow(dead_code)] // the probe opens them (raw-ip-plan.md, stage 3)
     pub(crate) fn open_raw(self: &Arc<Self>, kinds: &[crate::transport::RawKind]) -> bool {
         if self.transport.raw().is_some() {
             return true;
@@ -1214,7 +1345,11 @@ impl Node {
     /// The peer proved its identity with a packet from `from`: that is where it is now
     /// (roaming, NAT port change). Unauthenticated packets never move an endpoint.
     fn roam(&self, peer: NodeId, from: Endpoint) {
-        if self.storage.route_by_id(&peer).map(|r| r.endpoint) != Some(from) {
+        let was = self.storage.route_by_id(&peer).map(|r| r.endpoint);
+        if was != Some(from) {
+            if let (Some(Endpoint::Udp(old)), Endpoint::Raw(..)) = (was, from) {
+                self.raw.lock().last_udp.insert(peer, old);
+            }
             log::info!("Link | peer {} at new endpoint {from}", node(peer));
             self.storage.set_peer(peer, PeerUpdate { endpoint: Some(Some(from)), ..Default::default() });
         }
@@ -1234,7 +1369,15 @@ impl Node {
                 if storage.get(&peer).is_none_or(|(r, _)| Some(r.name) != update.name || Some(r.addr) != update.addr) {
                     storage.set_peer(peer, update);
                 }
-                self.roam(peer, from);
+                // A handshake over another transport than a live link uses (UDP tried again
+                // while on a raw path) does not move it: our answer may not get back that way.
+                // If it does, the peer moves over and its data moves us.
+                let other_way = reply.is_some()
+                    && self.link_alive(&peer)
+                    && self.storage.endpoint(&peer).is_some_and(|e| !same_transport(&e, &from));
+                if !other_way {
+                    self.roam(peer, from);
+                }
                 // the link found it in time: not judged again a moment later
                 self.admit(&cert);
                 self.member_seen(&cert).await;

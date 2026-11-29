@@ -2370,6 +2370,7 @@ pub(crate) mod tests {
             forwards: Vec::new(),
             allow_remote: false,
             config_path: test_config(&identity, admin.then_some(&secret), &cert),
+            raw: Default::default(),
         };
         let node = Node::new(storage, transport, (links, e2e), Vec::new(), None, cert.body.ipv4(), ctx);
         let sock = ApiSocket::bind("127.0.0.1:0").await.unwrap();
