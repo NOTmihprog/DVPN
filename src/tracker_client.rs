@@ -1,7 +1,7 @@
 //! The client side of a tracker session (PLAN §11): a masked Noise session (`tunnel.rs`),
 //! announces with our certificates, the members the tracker reports, and group record sync.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -18,6 +18,7 @@ use crate::obfs::MAX_PAD;
 use crate::proto::{DATA, DATA_HDR, HS_RESP, TrackerMsg};
 use crate::state::{Entry, Membership, StateStore, SyncMsg};
 use crate::storage::{PeerStorage, PeerUpdate};
+use crate::transport::{Endpoint, RawKind};
 use crate::tunnel::{self, ClientHello, TrackerKeys};
 
 /// Each announce also refreshes the members list (and their current addresses) from the server.
@@ -53,6 +54,9 @@ struct State {
     // Wall-clock copies, reported through the API.
     announce_ts: f64,
     response_ts: f64,
+    /// Handshakes sent while not connected, and since when we are not.
+    attempts: u32,
+    down_since: Instant,
 }
 
 impl Default for State {
@@ -69,6 +73,8 @@ impl Default for State {
             last_response: None,
             announce_ts: 0.0,
             response_ts: 0.0,
+            attempts: 0,
+            down_since: Instant::now(),
         }
     }
 }
@@ -78,9 +84,9 @@ impl Default for State {
 #[derive(Default)]
 pub struct Output {
     pub packets: Vec<Vec<u8>>,
-    /// Send `packets` to every address of the tracker, not just the current one: a handshake
-    /// while not connected goes to all of them at once (IPv6 and IPv4), the first to answer wins.
-    pub to_all: bool,
+    /// Where to send `packets`; empty: the current path (`addr`). A handshake while not
+    /// connected goes to several at once (IPv6 and IPv4, UDP or raw IP), the first to answer wins.
+    pub to: Vec<Endpoint>,
     pub status: Option<bool>,
     pub members: Vec<Cert>,
     /// Address candidates of members, as the tracker reported them.
@@ -89,9 +95,13 @@ pub struct Output {
 }
 
 pub struct TrackerClient {
-    /// All addresses of the tracker (IPv6 first); `cur` is the one the session runs over.
+    /// All addresses of the tracker (IPv6 first); `cur` is the path the session runs over.
     addrs: Vec<SocketAddr>,
-    cur: std::sync::atomic::AtomicUsize,
+    cur: Mutex<Endpoint>,
+    /// Raw IP kinds to try when UDP gets no answer (set once the node's raw sockets are open).
+    raw: Mutex<Vec<RawKind>>,
+    /// `[transport] kinds` has "udp".
+    udp: std::sync::atomic::AtomicBool,
     pub key: VerifyingKey,
     keys: TrackerKeys,
     identity: Arc<Identity>,
@@ -132,8 +142,10 @@ impl TrackerClient {
         let log_prefix = format!("Client {name} |");
         log::info!("{log_prefix} Connection status initiated");
         TrackerClient {
+            cur: Mutex::new(Endpoint::Udp(addrs[0])),
             addrs,
-            cur: Default::default(),
+            raw: Mutex::new(Vec::new()),
+            udp: std::sync::atomic::AtomicBool::new(true),
             key,
             keys: TrackerKeys::new(NodeId::from(key)),
             identity,
@@ -150,13 +162,54 @@ impl TrackerClient {
         self.state.lock().last_announce = None;
     }
 
-    /// The address the session runs over (or the next to try).
-    pub fn addr(&self) -> SocketAddr {
-        self.addrs[self.cur.load(std::sync::atomic::Ordering::Relaxed) % self.addrs.len()]
+    /// The path the session runs over (or the first to try).
+    pub fn addr(&self) -> Endpoint {
+        *self.cur.lock()
     }
 
+    /// The tracker's UDP addresses.
     pub fn addrs(&self) -> &[SocketAddr] {
         &self.addrs
+    }
+
+    /// Whether `ip` is one of the tracker's addresses (packets over raw IP have no port).
+    pub fn has_ip(&self, ip: IpAddr) -> bool {
+        self.addrs.iter().any(|a| a.ip() == ip)
+    }
+
+    /// The raw kinds to try when UDP does not get through.
+    pub fn set_raw(&self, kinds: Vec<RawKind>) {
+        *self.raw.lock() = kinds;
+    }
+
+    pub fn set_udp(&self, on: bool) {
+        self.udp.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// How long we have not been connected (None while connected).
+    pub fn down_for(&self) -> Option<Duration> {
+        let s = self.state.lock();
+        (!s.connected).then(|| s.down_since.elapsed())
+    }
+
+    /// Where a handshake goes while not connected: every UDP address, or every raw kind to
+    /// every host of the tracker; with both, they take turns (the server answers the copy
+    /// that came first, by the path it came, which may be the one that is cut).
+    fn hello_paths(&self, attempt: u32) -> Vec<Endpoint> {
+        let udp = self.udp.load(std::sync::atomic::Ordering::Relaxed);
+        let kinds = self.raw.lock().clone();
+        let mut ips: Vec<IpAddr> = Vec::new();
+        for a in &self.addrs {
+            if !ips.contains(&a.ip()) {
+                ips.push(a.ip());
+            }
+        }
+        let raw: Vec<Endpoint> = ips.iter().flat_map(|ip| kinds.iter().map(|k| Endpoint::Raw(*k, *ip))).collect();
+        if raw.is_empty() || (udp && attempt.is_multiple_of(2)) {
+            self.addrs.iter().map(|a| Endpoint::Udp(*a)).collect()
+        } else {
+            raw
+        }
     }
 
     fn in_group(&self, g: &crate::group::GroupId) -> bool {
@@ -204,7 +257,10 @@ impl TrackerClient {
             && let Some((packets, hello)) = tunnel::client_hello(&self.keys, &self.identity, rand::random())
         {
             out.packets.extend(packets);
-            out.to_all = !s.connected;
+            if !s.connected {
+                out.to = self.hello_paths(s.attempts);
+                s.attempts += 1;
+            }
             s.hello = Some((hello, Instant::now()));
             if !s.connected {
                 log::debug!("{} Connection status connecting", self.log_prefix);
@@ -238,26 +294,24 @@ impl TrackerClient {
         out
     }
 
-    pub fn handle(&self, packet: &[u8], from: SocketAddr, storage: &PeerStorage) -> Output {
+    /// A packet from the tracker's address; None if it is not an authenticated one of this
+    /// tracker (over raw IP a peer on the tracker's host may have sent it).
+    pub fn handle(&self, packet: &[u8], from: Endpoint, storage: &PeerStorage) -> Option<Output> {
         let mut out = Output::default();
         let mut p = packet.to_vec();
-        let Some(len) = self.keys.obfs.open(&mut p) else { return out };
+        let len = self.keys.obfs.open(&mut p)?;
         let p = &mut p[..len];
         let mut s = self.state.lock();
         match p[0] {
             HS_RESP => {
-                let Some((hello, _)) = s.hello.as_ref().filter(|(h, _)| tunnel::resp_receiver_idx(p) == Some(h.idx))
-                else {
-                    return out;
-                };
+                let (hello, _) = s.hello.as_ref().filter(|(h, _)| tunnel::resp_receiver_idx(p) == Some(h.idx))?;
                 let Some(session) = tunnel::client_finish(&self.keys, hello, p) else {
                     log::info!("{} handshake reply does not verify", self.log_prefix);
-                    return out;
+                    return None;
                 };
                 s.hello = None;
-                if let Some(i) = self.addrs.iter().position(|a| *a == from) {
-                    self.cur.store(i, std::sync::atomic::Ordering::Relaxed);
-                }
+                *self.cur.lock() = from;
+                s.attempts = 0;
                 s.previous = s.session.replace(Arc::new(session));
                 s.rekey_after = rand::rng().random_range(REKEY);
                 s.last_response = Some(Instant::now());
@@ -274,13 +328,13 @@ impl TrackerClient {
                 s.send(&mut out, &TrackerMsg::Sync(SyncMsg::Records { records: Vec::new() }));
             }
             DATA => {
-                let Some(idx) = p.get(3..7).map(|b| u32::from_le_bytes(b.try_into().unwrap())) else { return out };
-                let Some(session) =
-                    [&s.session, &s.previous].into_iter().flatten().find(|x| x.local_idx == idx).cloned()
-                else {
-                    return out;
-                };
-                let Some(plain) = session.open(p) else { return out };
+                let idx = p.get(3..7).map(|b| u32::from_le_bytes(b.try_into().unwrap()))?;
+                let session = [&s.session, &s.previous].into_iter().flatten().find(|x| x.local_idx == idx).cloned()?;
+                let plain = session.open(p)?;
+                if *self.cur.lock() != from {
+                    // authenticated: the path moved (a NAT, or the server answers by another way)
+                    *self.cur.lock() = from;
+                }
                 s.last_response = Some(Instant::now());
                 s.response_ts = unix_now();
                 match TrackerMsg::decode(&p[plain]) {
@@ -307,9 +361,9 @@ impl TrackerClient {
                     None => log::info!("{} Received packet | decode error", self.log_prefix),
                 }
             }
-            _ => {}
+            _ => return None,
         }
-        out
+        Some(out)
     }
 
     /// A member of one of our groups is at `addr`. The certificate is checked here too: the

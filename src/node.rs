@@ -868,7 +868,18 @@ impl Node {
                 me.member_seen(&own).await;
             });
         }
+        for c in &self.clients {
+            c.set_udp(self.group.raw.udp);
+        }
         self.tasks.spawn(self.clone().udp_loop());
+        if !self.group.raw.udp {
+            // no UDP: raw IP is the only way, from the start
+            #[cfg(target_os = "linux")]
+            if !self.open_raw(&self.group.raw.kinds) {
+                self.raw.lock().failed = true;
+                log::error!("Raw IP | UDP is off ([transport] kinds) and raw sockets cannot be opened: no peer is reachable");
+            }
+        }
         self.tasks.spawn(self.clone().link_loop());
         self.tasks.spawn(self.clone().tracker_loop());
         // one TUN loop for the node's life: it follows `set_tun`, so a device handed in at any
@@ -925,7 +936,8 @@ impl Node {
                 // UDP and raw paths take turns: a copy of the same handshake that arrives over
                 // UDP first would make the reply go back over UDP, which may be the way that
                 // is cut, and the raw copy would be dropped as a replay
-                if !raw.is_empty() && n % 2 == 1 {
+                // without UDP (or to a peer reachable over raw IP only) no turns
+                if !raw.is_empty() && (n % 2 == 1 || self.raw_now(&peer)) {
                     targets = raw;
                 }
             }
@@ -940,7 +952,7 @@ impl Node {
 
     /// `[transport.raw] enabled`, and on a system that has raw IP.
     pub fn raw_enabled(&self) -> bool {
-        cfg!(target_os = "linux") && self.group.raw.enabled
+        cfg!(target_os = "linux") && self.group.raw.raw()
     }
 
     /// The raw kinds whose sockets are open.
@@ -952,13 +964,21 @@ impl Node {
         Vec::new()
     }
 
+    /// Raw IP to `peer` right away, without waiting `probe_after` for UDP: UDP is off here, or
+    /// the peer is reachable over raw IP only (a tracker saw it there: port 0).
+    fn raw_now(&self, peer: &NodeId) -> bool {
+        !self.group.raw.udp
+            || matches!(self.storage.endpoint(peer), Some(Endpoint::Udp(a)) if a.port() == 0)
+    }
+
     /// Raw IP paths to try for `peer` besides `targets` (its UDP ones): every kind to each of
     /// their hosts, once the peer has gone `probe_after` without a session and the sockets are
     /// open (`raw_tick`).
     fn raw_targets(&self, peer: &NodeId, targets: &[Endpoint]) -> Vec<Endpoint> {
         #[cfg(target_os = "linux")]
         if let Some(r) = self.transport.raw() {
-            let due = self.raw.lock().trying.get(peer).is_some_and(|(t, _)| t.elapsed() >= self.group.raw.probe_after);
+            let due = self.raw_now(peer)
+                || self.raw.lock().trying.get(peer).is_some_and(|(t, _)| t.elapsed() >= self.group.raw.probe_after);
             if !due {
                 return Vec::new();
             }
@@ -1018,10 +1038,11 @@ impl Node {
         if !has_session {
             #[cfg(target_os = "linux")]
             {
-                let due = self.group.raw.enabled
+                let due = self.group.raw.raw()
                     && self.transport.raw().is_none()
                     && !self.raw.lock().failed
-                    && self.raw.lock().trying.get(&id).is_some_and(|(t, _)| t.elapsed() >= self.group.raw.probe_after);
+                    && (self.raw_now(&id)
+                        || self.raw.lock().trying.get(&id).is_some_and(|(t, _)| t.elapsed() >= self.group.raw.probe_after));
                 if due && !self.open_raw(&self.group.raw.kinds) {
                     self.raw.lock().failed = true;
                 }
@@ -1033,6 +1054,9 @@ impl Node {
             let mut st = self.raw.lock();
             st.trying.remove(&id);
             st.hinted.remove(&id);
+        }
+        if !self.group.raw.udp {
+            return;
         }
         if !matches!(self.storage.endpoint(&id), Some(Endpoint::Raw(..))) {
             self.raw.lock().udp_next.remove(&id);
@@ -1121,7 +1145,7 @@ impl Node {
     }
 
     async fn send_tracker(&self, client: &TrackerClient, out: Output) {
-        let to: Vec<SocketAddr> = if out.to_all { client.addrs().to_vec() } else { vec![client.addr()] };
+        let to: Vec<Endpoint> = if out.to.is_empty() { vec![client.addr()] } else { out.to.clone() };
         for a in &to {
             for p in &out.packets {
                 self.transport.send_to(p, *a).await;
@@ -1141,7 +1165,7 @@ impl Node {
         }
         self.apply(&out.changed);
         if let Some(connected) = out.status {
-            self.storage.emit(Event::Server { addr: client.addr(), connected });
+            self.storage.emit(Event::Server { addr: client.addr().addr(), connected });
             if !connected && self.transport.can_change_port() && self.clients.iter().all(|c| !c.is_connected()) {
                 self.transport.change_port().await;
             }
@@ -1160,6 +1184,16 @@ impl Node {
                 cands_at = Some(Instant::now());
             }
             for c in &self.clients {
+                // a tracker UDP does not reach: raw IP to it as to a peer (probe_after)
+                #[cfg(target_os = "linux")]
+                if self.group.raw.raw()
+                    && self.transport.raw().is_none()
+                    && !self.raw.lock().failed
+                    && c.down_for().is_some_and(|d| d >= self.group.raw.probe_after)
+                    && !self.open_raw(&self.group.raw.kinds)
+                {
+                    self.raw.lock().failed = true;
+                }
                 let out = c.tick(&cands);
                 self.send_tracker(c, out).await;
             }
@@ -1350,14 +1384,15 @@ impl Node {
         let mut buf = vec![0u8; MAX_DATAGRAM];
         loop {
             let (n, from) = self.transport.recv_from(&mut buf).await;
-            if n == 0 {
+            if n == 0 || !self.group.raw.udp {
                 continue;
             }
             // Peer packets have no readable type byte, so trackers are told apart by address.
             match self.clients_by_addr.get(&from) {
                 Some(c) => {
-                    let out = c.handle(&buf[..n], from, &self.storage);
-                    self.send_tracker(c, out).await;
+                    if let Some(out) = c.handle(&buf[..n], Endpoint::Udp(from), &self.storage) {
+                        self.send_tracker(c, out).await;
+                    }
                 }
                 None => self.handle_peer_packet(&mut buf[..n], Endpoint::Udp(from)).await,
             }
@@ -1380,6 +1415,9 @@ impl Node {
                 }
                 let kinds: Vec<String> = r.kinds().iter().map(|k| k.to_string()).collect();
                 log::info!("Raw IP | sockets open: {}", kinds.join(", "));
+                for c in &self.clients {
+                    c.set_raw(r.kinds());
+                }
                 if let crate::config::RawFirewallMode::Insert { family, table, chain } = &self.group.raw.firewall {
                     let protos: Vec<u8> = r.kinds().iter().map(|k| k.proto()).collect();
                     let fw = tokio::task::block_in_place(|| crate::rawfw::RawFirewall::insert(family, table, chain, &protos));
@@ -1400,7 +1438,22 @@ impl Node {
         let mut buf = vec![0u8; MAX_DATAGRAM + 128];
         loop {
             match raw.recv(i, &mut buf).await {
-                Ok((range, kind, ip)) => self.handle_peer_packet(&mut buf[range], Endpoint::Raw(kind, ip)).await,
+                Ok((range, kind, ip)) => {
+                    let from = Endpoint::Raw(kind, ip);
+                    // a tracker's host may run a node too: whatever its tracker does not take
+                    // is a peer packet
+                    let mut tracker = None;
+                    for c in self.clients.iter().filter(|c| c.has_ip(ip)) {
+                        if let Some(out) = c.handle(&buf[range.clone()], from, &self.storage) {
+                            tracker = Some((c, out));
+                            break;
+                        }
+                    }
+                    match tracker {
+                        Some((c, out)) => self.send_tracker(c, out).await,
+                        None => self.handle_peer_packet(&mut buf[range], from).await,
+                    }
+                }
                 Err(e) => {
                     log::debug!("Raw IP | recv error: {e}");
                     tokio::task::yield_now().await;

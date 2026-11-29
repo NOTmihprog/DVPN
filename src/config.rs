@@ -74,8 +74,10 @@ pub struct PeerConfig {
 /// reach. Linux only; on by default, the sockets are opened only once a peer needs them.
 #[derive(Clone, Debug)]
 pub struct RawConfig {
-    pub enabled: bool,
-    /// In the order they are tried.
+    /// `"udp"` in `[transport] kinds`: peer links and trackers over UDP. Without it the node
+    /// sends nothing over UDP and ignores what comes in, raw IP from the start.
+    pub udp: bool,
+    /// The raw kinds of `[transport] kinds`; empty: no raw IP.
     pub kinds: Vec<crate::transport::RawKind>,
     /// How long a peer goes without a session over UDP before raw paths are tried too.
     pub probe_after: std::time::Duration,
@@ -101,7 +103,7 @@ impl Default for RawConfig {
     fn default() -> Self {
         use crate::transport::RawKind;
         RawConfig {
-            enabled: true,
+            udp: true,
             kinds: vec![RawKind::Esp(50), RawKind::Gre(47), RawKind::Plain(253)],
             probe_after: std::time::Duration::from_secs(8),
             udp_retry: std::time::Duration::from_secs(600),
@@ -110,19 +112,51 @@ impl Default for RawConfig {
     }
 }
 
+impl RawConfig {
+    /// Raw IP allowed (some raw kind in `[transport] kinds`).
+    pub fn raw(&self) -> bool {
+        !self.kinds.is_empty()
+    }
+}
+
+/// `[transport]`: `kinds = ["udp", "esp", "gre", "raw:253"]` (which connection types the node
+/// may use), and `[transport.raw]` (`parse_raw`).
+fn parse_transport(t: &Table) -> anyhow::Result<RawConfig> {
+    let mut c = match t.get("raw") {
+        Some(item) => parse_raw(item.as_table().ok_or_else(|| anyhow!("[transport.raw] is not a table"))?)
+            .map_err(|e| anyhow!("[transport.raw] {e:#}"))?,
+        None => RawConfig::default(),
+    };
+    if let Some(v) = t.get("kinds") {
+        let a = v
+            .as_array()
+            .ok_or_else(|| anyhow!("kinds: expected a list, e.g. [\"udp\", \"esp\", \"gre\", \"raw:253\"]"))?;
+        c.udp = false;
+        c.kinds.clear();
+        for k in a {
+            let k = k.as_str().ok_or_else(|| anyhow!("kinds: expected strings"))?;
+            if k.trim().eq_ignore_ascii_case("udp") {
+                c.udp = true;
+            } else {
+                let k = k.parse().map_err(|e| anyhow!("kinds: {e}"))?;
+                if !c.kinds.contains(&k) {
+                    c.kinds.push(k);
+                }
+            }
+        }
+        if !c.udp && c.kinds.is_empty() {
+            bail!("kinds: at least one connection type is needed");
+        }
+    }
+    Ok(c)
+}
+
 fn parse_raw(t: &Table) -> anyhow::Result<RawConfig> {
     let mut c = RawConfig::default();
-    if let Some(v) = t.get("enabled") {
-        c.enabled = v.as_bool().ok_or_else(|| anyhow!("enabled: expected true or false"))?;
-    }
-    if let Some(v) = t.get("kinds") {
-        let a = v.as_array().ok_or_else(|| anyhow!("kinds: expected a list, e.g. [\"esp\", \"gre\", \"raw:253\"]"))?;
-        c.kinds = a
-            .iter()
-            .map(|k| k.as_str().ok_or_else(|| anyhow!("kinds: expected strings"))?.parse().map_err(|e| anyhow!("kinds: {e}")))
-            .collect::<anyhow::Result<_>>()?;
-        let mut seen = HashSet::new();
-        c.kinds.retain(|k| seen.insert(*k));
+    for old in ["enabled", "kinds"] {
+        if t.contains_key(old) {
+            bail!("{old}: the connection types are [transport] kinds now, e.g. kinds = [\"udp\", \"esp\", \"gre\", \"raw:253\"]");
+        }
     }
     let secs = |key: &str, min: u64| -> anyhow::Result<Option<std::time::Duration>> {
         match t.get(key) {
@@ -1192,10 +1226,10 @@ impl Config {
         if section(&doc, "group").is_some() {
             log::warn!("[group] psk in {file} is ignored: create or join a group (dvpn group --help)");
         }
-        let raw = match section(&doc, "transport").and_then(|t| t.get("raw")) {
+        let raw = match doc.get("transport") {
             Some(item) => {
-                let t = item.as_table().ok_or_else(|| anyhow!("[transport.raw] is not a table in {file}"))?;
-                parse_raw(t).map_err(|e| anyhow!("[transport.raw] {e:#} in {file}"))?
+                let t = item.as_table().ok_or_else(|| anyhow!("[transport] is not a table in {file}"))?;
+                parse_transport(t).map_err(|e| anyhow!("[transport] {e:#} in {file}"))?
             }
             None => RawConfig::default(),
         };
@@ -1835,30 +1869,36 @@ mod tests {
     fn transport_raw() {
         use crate::transport::RawKind;
         let c = with_group("").unwrap();
-        assert!(c.raw.enabled && c.raw.firewall == RawFirewallMode::Conntrack);
+        assert!(c.raw.udp && c.raw.raw() && c.raw.firewall == RawFirewallMode::Conntrack);
         assert_eq!(c.raw.kinds, vec![RawKind::Esp(50), RawKind::Gre(47), RawKind::Plain(253)]);
         let c = with_group(
-            "[transport.raw]\nenabled = false\nkinds = [\"gre\", \"esp:99\", \"gre\"]\nprobe_after = 3\nudp_retry = 60\n\
+            "[transport]\nkinds = [\"gre\", \"esp:99\", \"gre\"]\n[transport.raw]\nprobe_after = 3\nudp_retry = 60\n\
              firewall = \"insert\"\nfirewall_chain = \"inet filter input\"\n",
         )
         .unwrap();
-        assert!(!c.raw.enabled);
+        assert!(!c.raw.udp, "no udp in kinds: UDP off");
         assert_eq!(c.raw.kinds, vec![RawKind::Gre(47), RawKind::Esp(99)], "duplicates dropped, order kept");
         assert_eq!((c.raw.probe_after.as_secs(), c.raw.udp_retry.as_secs()), (3, 60));
         assert_eq!(
             c.raw.firewall,
             RawFirewallMode::Insert { family: "inet".into(), table: "filter".into(), chain: "input".into() }
         );
+        let c = with_group("[transport]\nkinds = [\"UDP\"]\n").unwrap();
+        assert!(c.raw.udp && !c.raw.raw(), "only UDP: no raw IP");
         assert_eq!(with_group("[transport.raw]\nfirewall = \"manual\"\n").unwrap().raw.firewall, RawFirewallMode::Manual);
         for bad in [
             "firewall = \"insert\"",
             "firewall = \"insert\"\nfirewall_chain = \"filter input\"",
             "firewall = \"open\"",
-            "kinds = [\"raw\"]",
             "udp_retry = 5",
             "probe_after = 0",
+            "enabled = false",
+            "kinds = [\"esp\"]",
         ] {
             assert!(with_group(&format!("[transport.raw]\n{bad}\n")).is_err(), "{bad}");
+        }
+        for bad in ["kinds = []", "kinds = [\"tcp\"]", "kinds = \"udp\""] {
+            assert!(with_group(&format!("[transport]\n{bad}\n")).is_err(), "{bad}");
         }
     }
 

@@ -18,7 +18,7 @@ use crate::noise::{TAG_LEN, Tai64n};
 use crate::obfs::MAX_PAD;
 use crate::proto::{DATA, DATA_HDR, HS_INIT, MAX_ANNOUNCE_CERTS, MAX_CANDIDATES, MAX_DATAGRAM, TrackerMsg};
 use crate::state::{Admitted, Entry, Membership, StateStore, SyncMsg, record_key};
-use crate::transport::{bind_udp, normalize, wire_addr};
+use crate::transport::{Endpoint, bind_udp, normalize, wire_addr};
 use crate::tunnel::{self, MAX_SKEW, TrackerKeys};
 
 /// A client that sent nothing for this long is dropped.
@@ -72,8 +72,8 @@ fn source(ip: IpAddr) -> IpAddr {
 }
 
 struct Client {
-    /// Where its last authenticated packet came from.
-    addr: SocketAddr,
+    /// Where its last authenticated packet came from (UDP, or raw IP).
+    addr: Endpoint,
     /// The session we send on, and a newer one waiting for the client's first packet on it.
     current: Option<Arc<Session>>,
     next: Option<Arc<Session>>,
@@ -85,7 +85,7 @@ struct Client {
     last_seen: Instant,
 }
 
-type Out = Vec<(Vec<u8>, SocketAddr)>;
+type Out = Vec<(Vec<u8>, Endpoint)>;
 
 pub struct Server {
     identity: Identity,
@@ -203,7 +203,8 @@ impl Server {
     fn member(&self, group: &GroupId, node: &NodeId) -> Option<TrackerMsg> {
         let c = self.clients.get(node)?;
         let cert = Box::new(c.certs.get(group)?.clone());
-        Some(TrackerMsg::Found { cert, addr: c.addr, candidates: c.candidates.clone() })
+        // a client over raw IP is told about with port 0: peers try raw IP to it at once
+        Some(TrackerMsg::Found { cert, addr: c.addr.addr(), candidates: c.candidates.clone() })
     }
 
     /// Tells the other online members of `node`'s groups where it is.
@@ -217,7 +218,7 @@ impl Server {
         }
     }
 
-    fn handshake(&mut self, out: &mut Out, packet: &[u8], wire_len: usize, from: SocketAddr) {
+    fn handshake(&mut self, out: &mut Out, packet: &[u8], wire_len: usize, from: Endpoint) {
         let Some(acc) = tunnel::server_read(&self.identity, packet) else { return };
         let node = acc.node;
         let new = !self.clients.contains_key(&node);
@@ -260,7 +261,7 @@ impl Server {
         out.push((reply, from));
     }
 
-    fn data(&mut self, out: &mut Out, packet: &mut [u8], from: SocketAddr) {
+    fn data(&mut self, out: &mut Out, packet: &mut [u8], from: Endpoint) {
         let Some(idx) = packet.get(3..7).map(|b| u32::from_le_bytes(b.try_into().unwrap())) else { return };
         let Some((node, session)) = self.by_idx.get(&idx).cloned() else { return };
         if !session.usable() {
@@ -411,7 +412,8 @@ impl Server {
 
     /// Handles one datagram; returns the datagrams to send. Anything that is not an
     /// authenticated packet of a session, or a fresh handshake, gets no answer.
-    pub fn handle(&mut self, packet: &[u8], from: SocketAddr) -> Out {
+    pub fn handle(&mut self, packet: &[u8], from: impl Into<Endpoint>) -> Out {
+        let from = from.into();
         let mut out = Out::new();
         let mut p = packet.to_vec();
         let Some(len) = self.keys.obfs.open(&mut p) else { return out };
@@ -476,17 +478,94 @@ impl Server {
     }
 }
 
-/// Serves on `addr:port` (`::` = IPv6 and IPv4 on one socket).
+/// Where the server's datagrams go out: the UDP socket, or raw IP sockets.
+struct Sender {
+    sock: Arc<UdpSocket>,
+    families: crate::transport::Families,
+    #[cfg(target_os = "linux")]
+    raw: Option<Arc<crate::rawip::RawSockets>>,
+}
+
+impl Sender {
+    async fn send(&self, out: Out) {
+        for (p, to) in out {
+            match to {
+                Endpoint::Udp(a) => {
+                    let Some(w) = wire_addr(self.families, a) else { continue };
+                    if let Err(e) = self.sock.send_to(&p, w).await {
+                        log::info!("Server | send to {a} error: {e}");
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                Endpoint::Raw(kind, ip) => {
+                    if let Some(r) = &self.raw {
+                        r.send(kind, ip, &p).await;
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                Endpoint::Raw(..) => {}
+            }
+        }
+    }
+}
+
+/// Raw IP for the server (Linux): sockets of `raw.kinds`, and the firewall as `raw.firewall`
+/// says. A server cannot wait for conntrack (clients come to it), so in `conntrack` and
+/// `manual` mode the log says what to open.
+#[cfg(target_os = "linux")]
+fn open_raw(raw: &crate::config::RawConfig) -> (Option<Arc<crate::rawip::RawSockets>>, Option<crate::rawfw::RawFirewall>) {
+    if !raw.raw() {
+        return (None, None);
+    }
+    let r = match crate::rawip::RawSockets::open(&raw.kinds) {
+        Ok(r) => r,
+        Err(e) => {
+            log::warn!("Server | no raw IP (needs CAP_NET_RAW): {e}");
+            return (None, None);
+        }
+    };
+    let kinds: Vec<String> = r.kinds().iter().map(|k| k.to_string()).collect();
+    let mut protos: Vec<u8> = r.kinds().iter().map(|k| k.proto()).collect();
+    protos.sort_unstable();
+    protos.dedup();
+    log::info!("Server | raw IP: {}", kinds.join(", "));
+    let fw = match &raw.firewall {
+        crate::config::RawFirewallMode::Insert { family, table, chain } => {
+            crate::rawfw::RawFirewall::insert_any(family, table, chain, &protos)
+        }
+        _ => {
+            let p = protos.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ");
+            log::info!(
+                "Server | clients over raw IP get in only if the firewall here accepts protocols {p}, e.g. \
+                 nft insert rule inet filter input meta l4proto {{ {p} }} accept (or [transport.raw] firewall = \"insert\")"
+            );
+            None
+        }
+    };
+    (Some(Arc::new(r)), fw)
+}
+
+/// Serves on `addr:port` (`::` = IPv6 and IPv4 on one socket), and over raw IP (`raw`).
 /// `joins`: the file that remembers who used which invite.
 pub async fn run(
     addr: std::net::IpAddr,
     port: u16,
     identity: Identity,
     joins: Option<std::path::PathBuf>,
+    raw: &crate::config::RawConfig,
 ) -> std::io::Result<()> {
     let (sock, families) = bind_udp(addr, port)?;
     log::info!("Server started listen: {}", std::net::SocketAddr::new(addr, port));
-    let sock: Arc<UdpSocket> = Arc::new(sock);
+    #[cfg(target_os = "linux")]
+    let (rawsocks, _fw) = open_raw(raw);
+    #[cfg(not(target_os = "linux"))]
+    let _ = raw;
+    let sender = Arc::new(Sender {
+        sock: Arc::new(sock),
+        families,
+        #[cfg(target_os = "linux")]
+        raw: rawsocks.clone(),
+    });
     let mut server = Server::new(identity);
     if let Some(p) = joins {
         server.keep_joins(p);
@@ -494,24 +573,55 @@ pub async fn run(
     let server = Arc::new(Mutex::new(server));
 
     let gc = {
-        let (sock, server) = (sock.clone(), server.clone());
+        let (sender, server) = (sender.clone(), server.clone());
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(5));
             loop {
                 tick.tick().await;
                 let out = server.lock().collect_garbage();
-                for (p, a) in out {
-                    if let Some(a) = wire_addr(families, a) {
-                        let _ = sock.send_to(&p, a).await;
-                    }
-                }
+                sender.send(out).await;
             }
         })
     };
+    #[cfg(target_os = "linux")]
+    let raw_tasks: Vec<tokio::task::JoinHandle<()>> = match &rawsocks {
+        Some(r) => (0..r.len())
+            .map(|i| {
+                let (sender, server, r) = (sender.clone(), server.clone(), r.clone());
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; MAX_DATAGRAM + 128];
+                    loop {
+                        match r.recv(i, &mut buf).await {
+                            Ok((range, kind, ip)) => {
+                                let out = server.lock().handle(&buf[range], Endpoint::Raw(kind, ip));
+                                sender.send(out).await;
+                            }
+                            Err(e) => {
+                                log::debug!("Server | raw recv error: {e}");
+                                tokio::task::yield_now().await;
+                            }
+                        }
+                    }
+                })
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    // the raw loops end with this function (it is dropped on ctrl-c, and so is the firewall rule)
+    #[cfg(target_os = "linux")]
+    struct AbortOnDrop(Vec<tokio::task::JoinHandle<()>>);
+    #[cfg(target_os = "linux")]
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.iter().for_each(|t| t.abort());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    let _raw_tasks = AbortOnDrop(raw_tasks);
 
     let mut buf = vec![0u8; MAX_DATAGRAM];
     loop {
-        let (n, from) = match sock.recv_from(&mut buf).await {
+        let (n, from) = match sender.sock.recv_from(&mut buf).await {
             Ok(r) => r,
             Err(e) => {
                 log::debug!("Server | recv error: {e}");
@@ -521,12 +631,7 @@ pub async fn run(
             }
         };
         let out = server.lock().handle(&buf[..n], normalize(from));
-        for (p, a) in out {
-            let Some(to) = wire_addr(families, a) else { continue };
-            if let Err(e) = sock.send_to(&p, to).await {
-                log::info!("Server | send to {a} error: {e}");
-            }
-        }
+        sender.send(out).await;
         if gc.is_finished() {
             return Ok(());
         }
@@ -642,7 +747,7 @@ mod tests {
         // the source used up its handshakes for the next few seconds
         st.hs_sources.insert(source(from.ip()), Bucket { tokens: -100.0, at: Instant::now() });
         assert!(st.handle(&hello(), from).is_empty());
-        assert!(!st.handle(&hello(), "198.51.100.10:4000".parse().unwrap()).is_empty());
+        assert!(!st.handle(&hello(), "198.51.100.10:4000".parse::<SocketAddr>().unwrap()).is_empty());
     }
 
     #[test]
@@ -740,7 +845,7 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert!(out[0].0.len() <= init.len(), "answer larger than the request");
         assert!(st.handle(init, from).is_empty(), "replayed handshake answered");
-        assert!(st.handle(init, "198.51.100.9:1".parse().unwrap()).is_empty(), "replay from elsewhere answered");
+        assert!(st.handle(init, "198.51.100.9:1".parse::<SocketAddr>().unwrap()).is_empty(), "replay from elsewhere answered");
         // a handshake for another tracker
         let other = TrackerKeys::new(Identity::generate().id());
         let (packets, _) = client_hello(&other, &id, 2).unwrap();

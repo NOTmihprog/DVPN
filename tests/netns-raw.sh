@@ -14,6 +14,9 @@
 #   1. UDP cut         -> the link comes up over ESP
 #   2. ESP cut too     -> it moves to another raw kind (GRE or raw:253: all are tried at once)
 #   3. UDP open again  -> back to UDP (udp_retry)
+#   4. node D (.30) with UDP off ([transport] kinds without "udp"): the tracker and both peers
+#      over raw IP only, not a single UDP packet on its wire
+#   5. A loses UDP to the tracker -> the tracker session comes back over raw IP
 #
 #   tests/netns-raw.sh                    # debug build
 #   DVPN=target/release/dvpn tests/netns-raw.sh
@@ -51,7 +54,7 @@ wait_for() {
 nsx() { ns=$1; shift; ip netns exec "$ns" "$@"; }
 bg() { name=$1; ns=$2; shift 2; ip netns exec "$ns" "$@" > "$W/$name.log" 2>&1 & PIDS="$PIDS $!"; }
 
-for ns in wan a c; do ip netns add $ns; nsx $ns ip link set lo up; done
+for ns in wan a c d; do ip netns add $ns; nsx $ns ip link set lo up; done
 nsx wan ip link add br0 type bridge
 nsx wan ip addr add 203.0.113.1/24 dev br0
 nsx wan ip link set br0 up
@@ -63,6 +66,7 @@ port() {
 }
 port a 203.0.113.10
 port c 203.0.113.20
+port d 203.0.113.30
 
 # A: no UDP with C, and a switch for ESP
 nsx a nft -f - <<'NFT'
@@ -141,6 +145,40 @@ wait_for 40 grep -Eq "at new endpoint 203\.0\.113\.20:[0-9]+" node-a.log || fail
 wait_for 10 nsx a ping -c1 -W1 10.10.44.3 || fail "a -> c back on UDP: no ping"
 nsx a ping -c3 -i0.2 -W1 10.10.44.3 >/dev/null || fail "a -> c back on UDP: loss"
 ok "UDP open again: back to UDP"
+
+grep -q "Server | raw IP: esp, gre, raw:253" tracker.log || fail "the tracker has no raw IP sockets"
+nsx d nft -f - <<'NFT'
+table inet count {
+    counter udp_out { }
+    chain out { type filter hook output priority 0; oifname "wan0" meta l4proto udp counter name udp_out; }
+}
+NFT
+mkdir d
+inv=$("$D" --dir "$W/a" group invite -n d -a 10.10.44.4 2>/dev/null) || fail "invite d"
+"$D" --dir "$W/d" group join "$inv" >/dev/null || fail "d: join"
+printf '\n[transport]\nkinds = ["esp", "gre", "raw:253"]\n' >> d/config.toml
+bg node-d d "$D" --dir "$W/d" -a 127.0.0.1:9902
+wait_for 30 grep -Eq "Connection status connected via (esp|gre|raw:253) 203\.0\.113\.1" node-d.log \
+    || fail "d did not reach the tracker over raw IP"
+wait_for 40 nsx a ping -c1 -W1 10.10.44.4 || fail "a -> d: no ping"
+wait_for 20 nsx c ping -c1 -W1 10.10.44.4 || fail "c -> d: no ping"
+nsx d ping -c3 -i0.2 -W1 10.10.44.1 >/dev/null || fail "d -> a: loss"
+sed 's/\x1b\[[0-9;]*m//g' node-a.log | grep -Eq "peer d\(.* at new endpoint (esp|gre|raw:253) 203\.0\.113\.30" \
+    || fail "a does not reach d over raw IP"
+n=$(nsx d nft list counter inet count udp_out | awk '/packets/ {print $2}')
+[ "$n" -eq 0 ] || fail "d sent $n UDP packets with UDP off"
+ok "d with UDP off: tracker over $(grep -Eo 'connected via [a-z0-9:]+' node-d.log | head -n1 | cut -d' ' -f3), peers over raw IP, 0 UDP packets"
+
+# A loses UDP to the tracker: after the tracker session times out it comes back over raw IP
+nsx a nft -f - <<'NFT'
+table inet cuttrk {
+    chain out { type filter hook output priority 0; ip daddr 203.0.113.1 meta l4proto udp drop; }
+    chain in { type filter hook input priority 0; ip saddr 203.0.113.1 meta l4proto udp drop; }
+}
+NFT
+wait_for 90 sh -c "sed 's/\x1b\[[0-9;]*m//g' '$W/node-a.log' | grep -Eq 'Connection status connected via (esp|gre|raw:253) 203\.0\.113\.1'" \
+    || fail "a did not reconnect to the tracker over raw IP"
+ok "a lost UDP to the tracker: reconnected over raw IP"
 
 for p in $PIDS; do kill "$p" 2>/dev/null || true; done
 wait 2>/dev/null || true

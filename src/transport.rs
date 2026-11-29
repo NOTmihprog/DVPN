@@ -223,6 +223,12 @@ impl Endpoint {
     }
 }
 
+impl PartialEq<SocketAddr> for Endpoint {
+    fn eq(&self, a: &SocketAddr) -> bool {
+        *self == Endpoint::Udp(*a)
+    }
+}
+
 impl From<SocketAddr> for Endpoint {
     fn from(a: SocketAddr) -> Self {
         Endpoint::Udp(a)
@@ -252,6 +258,8 @@ pub struct Transport {
     /// Raw IP sockets (ESP, GRE, raw:N), once opened for a path where UDP does not get through.
     #[cfg(target_os = "linux")]
     raw: arc_swap::ArcSwapOption<crate::rawip::RawSockets>,
+    /// `[transport] kinds` without "udp": nothing goes out over UDP.
+    udp_off: std::sync::atomic::AtomicBool,
 }
 
 fn random_port(range: (u16, u16)) -> u16 {
@@ -288,6 +296,7 @@ impl Transport {
                         pinned: std::sync::Mutex::new([0, 0]),
                         #[cfg(target_os = "linux")]
                         raw: arc_swap::ArcSwapOption::empty(),
+                        udp_off: std::sync::atomic::AtomicBool::new(false),
                     }));
                 }
                 Err(e) if attempt == 0 && bind_addr == IpAddr::V6(Ipv6Addr::UNSPECIFIED) => {
@@ -316,6 +325,15 @@ impl Transport {
         self.raw.store(raw);
     }
 
+    /// Whether UDP is in use (`[transport] kinds`).
+    pub fn udp(&self) -> bool {
+        !self.udp_off.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_udp(&self, on: bool) {
+        self.udp_off.store(!on, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn families(&self) -> Families {
         self.families
     }
@@ -330,6 +348,8 @@ impl Transport {
 
     pub async fn send_to(&self, buf: &[u8], to: impl Into<Endpoint>) {
         let addr = match to.into() {
+            // port 0: a peer that is reachable over raw IP only (a tracker saw it there)
+            Endpoint::Udp(a) if a.port() == 0 || !self.udp() => return,
             Endpoint::Udp(a) => a,
             Endpoint::Raw(kind, ip) => {
                 #[cfg(target_os = "linux")]

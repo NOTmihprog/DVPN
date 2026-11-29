@@ -2033,7 +2033,7 @@ impl Api {
             "peer_crypto_status" => {
                 if self.node.links.current(&self.peer_arg(p)?).is_some() { "noise_ikpsk2" } else { "no" }.into()
             }
-            "servers" => Value::Array(self.node.clients.iter().map(|c| addr_value(Some(c.addr()))).collect()),
+            "servers" => Value::Array(self.node.clients.iter().map(|c| addr_value(Some(c.addr().addr()))).collect()),
             "server_status" => self.server_arg(p)?.is_connected().into(),
             "server_key" => Value::Binary(self.server_arg(p)?.key.to_bytes().to_vec()),
             "server_last_announce" => self.server_arg(p)?.timestamps().0.into(),

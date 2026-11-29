@@ -160,7 +160,8 @@ cargo build --release --target x86_64-pc-windows-gnu   # нужен mingw-w64
 | split DNS для `.dvpn` | systemd-resolved и `resolvectl` (необязательно) |
 
 Узлу с маршрутами, шлюзом, ACL и DNS проще всего работать от **root** — так и устроена служба ниже. Сервер
-обнаружения root не нужен.
+обнаружения root не нужен; чтобы он принимал клиентов и по raw IP ([transports.md](transports.md#сервер-обнаружения)),
+ему нужен `CAP_NET_RAW` (без него он работает только по UDP).
 
 ### Размещение файлов
 

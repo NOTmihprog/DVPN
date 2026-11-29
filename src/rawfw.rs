@@ -23,6 +23,9 @@ const SET4: &str = "dvpn_raw4";
 const SET6: &str = "dvpn_raw6";
 
 pub struct RawFirewall {
+    /// `insert_any`: one rule for every source, no sets.
+    any: bool,
+    removed: std::sync::atomic::AtomicBool,
     family: String,
     table: String,
     chain: String,
@@ -64,7 +67,18 @@ impl RawFirewall {
     /// Inserts the rules for `protos` into `family table chain`; `None` (with a warning) if nft
     /// refuses, the node then works as with `conntrack`.
     pub fn insert(family: &str, table: &str, chain: &str, protos: &[u8]) -> Option<Self> {
+        Self::insert_with(family, table, chain, protos, false)
+    }
+
+    /// For the server: clients come from anywhere, so the rule takes every source.
+    pub fn insert_any(family: &str, table: &str, chain: &str, protos: &[u8]) -> Option<Self> {
+        Self::insert_with(family, table, chain, protos, true)
+    }
+
+    fn insert_with(family: &str, table: &str, chain: &str, protos: &[u8], any: bool) -> Option<Self> {
         let fw = RawFirewall {
+            any,
+            removed: std::sync::atomic::AtomicBool::new(false),
             family: family.into(),
             table: table.into(),
             chain: chain.into(),
@@ -80,11 +94,13 @@ impl RawFirewall {
         let protos = protos.join(", ");
         let (f, t, c) = (&fw.family, &fw.table, &fw.chain);
         let mut s = String::new();
-        if fw.v4 {
+        if any {
+            s += &format!("insert rule {f} {t} {c} meta l4proto {{ {protos} }} accept comment \"{COMMENT}\"\n");
+        } else if fw.v4 {
             s += &format!("add set {f} {t} {SET4} {{ type ipv4_addr; }}\n");
             s += &format!("insert rule {f} {t} {c} ip saddr @{SET4} meta l4proto {{ {protos} }} accept comment \"{COMMENT}\"\n");
         }
-        if fw.v6 {
+        if fw.v6 && !any {
             s += &format!("add set {f} {t} {SET6} {{ type ipv6_addr; }}\n");
             s += &format!("insert rule {f} {t} {c} ip6 saddr @{SET6} meta l4proto {{ {protos} }} accept comment \"{COMMENT}\"\n");
         }
@@ -102,6 +118,9 @@ impl RawFirewall {
 
     /// Lets raw packets from `ip` in.
     pub fn allow(&self, ip: IpAddr) {
+        if self.any {
+            return;
+        }
         let set = match ip {
             IpAddr::V4(_) if self.v4 => SET4,
             IpAddr::V6(_) if self.v6 => SET6,
@@ -119,6 +138,7 @@ impl RawFirewall {
 
     /// Removes our rules and sets (also those of an earlier process).
     pub fn remove(&self) {
+        self.removed.store(true, std::sync::atomic::Ordering::Relaxed);
         let (f, t, c) = (&self.family, &self.table, &self.chain);
         let Ok(o) = Command::new("nft").args(["-a", "list", "chain", f, t, c]).stderr(Stdio::null()).output() else {
             return;
@@ -134,6 +154,14 @@ impl RawFirewall {
             let _ = nft_script(&s);
         }
         self.allowed.lock().clear();
+    }
+}
+
+impl Drop for RawFirewall {
+    fn drop(&mut self) {
+        if !self.removed.load(std::sync::atomic::Ordering::Relaxed) {
+            self.remove();
+        }
     }
 }
 
