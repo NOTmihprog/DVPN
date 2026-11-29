@@ -2041,7 +2041,8 @@ impl Node {
             if self.acl_filter.load().is_some() {
                 self.flows.outbound(&buf[OFF..OFF + n]);
             }
-            let direct = self.links.current(&peer).is_some();
+            let session = self.links.current(&peer);
+            let direct = session.is_some();
             let mtu = if direct { DIRECT_MTU } else { RELAY_MTU };
             if n > mtu && packet::dont_fragment(&buf[OFF..OFF + n]) {
                 // does not fit the path: the sender lowers its packet size (path MTU discovery);
@@ -2053,7 +2054,7 @@ impl Node {
                 self.icmp_from(packet::IcmpError::TooBig(mtu as u16), &ip, from).await;
                 continue;
             }
-            let (Some(session), Some(route)) = (self.links.current(&peer), self.storage.route_by_id(&peer)) else {
+            let (Some(session), Some(route)) = (session, self.storage.route_by_id(&peer)) else {
                 // no direct session: through the mesh if there is a route (link_loop keeps
                 // trying the direct path meanwhile), else first contact
                 let ip = &buf[OFF..OFF + n];

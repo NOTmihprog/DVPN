@@ -20,7 +20,8 @@
 use blake2::Blake2s256;
 use blake2::digest::Digest;
 use chacha20poly1305::aead::{Aead, Payload};
-use chacha20poly1305::{AeadInOut, ChaCha20Poly1305, KeyInit, Nonce, Tag};
+use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
+use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, UnboundKey};
 use hmac::{Mac, SimpleHmac};
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -100,6 +101,16 @@ fn nonce(n: u64) -> Nonce {
     let mut b = [0u8; 12];
     b[4..].copy_from_slice(&n.to_le_bytes());
     Nonce::from(b)
+}
+
+fn ring_nonce(n: u64) -> ring::aead::Nonce {
+    let mut b = [0u8; 12];
+    b[4..].copy_from_slice(&n.to_le_bytes());
+    ring::aead::Nonce::assume_unique_for_key(b)
+}
+
+fn ring_key(k: &[u8; 32]) -> LessSafeKey {
+    LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, k).expect("a 32-byte key"))
 }
 
 fn dh(secret: &StaticSecret, public: &[u8; 32]) -> Result<[u8; 32], Error> {
@@ -185,9 +196,13 @@ impl Symmetric {
 
 /// Transport keys after a handshake. Stateless: the caller supplies the counter (sent in clear
 /// next to the ciphertext, as UDP reorders packets) and keeps its own replay window.
+///
+/// The data path uses ring's ChaCha20-Poly1305 (assembly with runtime CPU detection: NEON on
+/// ARM, AVX2 on x86_64), the same AEAD as the handshake's RustCrypto one, much faster per
+/// packet; the handshake keeps RustCrypto, it runs once per session.
 pub struct Transport {
-    send: ChaCha20Poly1305,
-    recv: ChaCha20Poly1305,
+    send: LessSafeKey,
+    recv: LessSafeKey,
     /// Final handshake hash; identifies the session (channel binding), e.g. for logs or tests.
     pub handshake_hash: [u8; 32],
 }
@@ -195,21 +210,23 @@ pub struct Transport {
 impl Transport {
     fn new(send: [u8; 32], recv: [u8; 32], handshake_hash: [u8; 32]) -> Self {
         Transport {
-            send: ChaCha20Poly1305::new(&send.into()),
-            recv: ChaCha20Poly1305::new(&recv.into()),
+            send: ring_key(&send),
+            recv: ring_key(&recv),
             handshake_hash,
         }
     }
 
     /// Encrypts `buf` in place; returns the tag to append.
-    pub fn seal(&self, counter: u64, aad: &[u8], buf: &mut [u8]) -> Tag {
-        self.send.encrypt_inout_detached(&nonce(counter), aad, buf.into()).expect("plaintext within AEAD limits")
+    pub fn seal(&self, counter: u64, aad: &[u8], buf: &mut [u8]) -> [u8; TAG_LEN] {
+        let tag = self.send.seal_in_place_separate_tag(ring_nonce(counter), Aad::from(aad), buf);
+        tag.expect("plaintext within AEAD limits").as_ref().try_into().unwrap()
     }
 
     /// Decrypts `buf` in place. Check the replay window before, and accept the counter into it
     /// only after this returns true.
     pub fn open(&self, counter: u64, aad: &[u8], buf: &mut [u8], tag: &[u8; TAG_LEN]) -> bool {
-        self.recv.decrypt_inout_detached(&nonce(counter), aad, buf.into(), &Tag::from(*tag)).is_ok()
+        let tag = ring::aead::Tag::from(*tag);
+        self.recv.open_in_place_separate_tag(ring_nonce(counter), Aad::from(aad), tag, buf, 0..).is_ok()
     }
 }
 
@@ -429,7 +446,7 @@ mod tests {
     fn roundtrip(t_a: &Transport, t_b: &Transport, msg: &[u8]) -> bool {
         let mut buf = msg.to_vec();
         let tag = t_a.seal(7, b"aad", &mut buf);
-        t_b.open(7, b"aad", &mut buf, &tag.into()) && buf == msg
+        t_b.open(7, b"aad", &mut buf, &tag) && buf == msg
     }
 
     #[test]
@@ -452,7 +469,7 @@ mod tests {
         // directions use different keys
         let mut buf = b"x".to_vec();
         let tag = ti.seal(1, b"", &mut buf);
-        assert!(!ti.open(1, b"", &mut buf, &tag.into()));
+        assert!(!ti.open(1, b"", &mut buf, &tag));
     }
 
     #[test]

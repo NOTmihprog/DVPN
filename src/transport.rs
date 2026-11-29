@@ -40,6 +40,49 @@ impl Families {
     }
 }
 
+/// Socket buffers of the UDP transport: the default ~208 KB overflows in bursts of a
+/// gigabit tunnel (RcvbufErrors, then TCP retransmits inside it).
+const SOCKET_BUFFER: usize = 8 << 20;
+
+/// Sets both buffers to `SOCKET_BUFFER`. Plain SO_RCVBUF is capped by net.core.rmem_max
+/// (208 KB by default), so on Linux the *FORCE variants go first (they need CAP_NET_ADMIN,
+/// which a node has anyway).
+fn big_buffers(sock: &Socket) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        let force = |opt: libc::c_int| {
+            let v = SOCKET_BUFFER as libc::c_int;
+            // SAFETY: a valid fd and a c_int option value of the right size
+            unsafe {
+                libc::setsockopt(
+                    sock.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    opt,
+                    (&v as *const libc::c_int).cast(),
+                    size_of::<libc::c_int>() as libc::socklen_t,
+                ) == 0
+            }
+        };
+        if !force(libc::SO_RCVBUFFORCE) {
+            let _ = sock.set_recv_buffer_size(SOCKET_BUFFER);
+        }
+        if !force(libc::SO_SNDBUFFORCE) {
+            let _ = sock.set_send_buffer_size(SOCKET_BUFFER);
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = sock.set_recv_buffer_size(SOCKET_BUFFER);
+        let _ = sock.set_send_buffer_size(SOCKET_BUFFER);
+    }
+    log::debug!(
+        "Transport | socket buffers: recv {:?}, send {:?}",
+        sock.recv_buffer_size().ok(),
+        sock.send_buffer_size().ok()
+    );
+}
+
 /// Binds a UDP socket: `::` gives a dual-stack socket. Returns it with its families.
 pub fn bind_udp(addr: IpAddr, port: u16) -> io::Result<(UdpSocket, Families)> {
     let sa = SocketAddr::new(addr, port);
@@ -58,6 +101,7 @@ pub fn bind_udp(addr: IpAddr, port: u16) -> io::Result<(UdpSocket, Families)> {
     if let Err(e) = sock.set_mark(crate::sysroute::FWMARK) {
         log::debug!("Transport | no fwmark on the socket: {e}");
     }
+    big_buffers(&sock);
     sock.bind(&sa.into())?;
     Ok((UdpSocket::from_std(sock.into())?, families))
 }

@@ -39,9 +39,15 @@ toml_edit = "0.25"
 tun-rs = { version = "2.8", features = ["async"] }
 x25519-dalek = { version = "3.0", features = ["static_secrets"] }
 socket2 = { version = "0.6", features = ["all"] }
+# ChaCha20-Poly1305 of the data path (noise.rs Transport): assembly, runtime CPU detection
+ring = "0.17"
 if-addrs = "0.15"
 argon2 = "0.5"
 rpassword = "7"
+
+[target.'cfg(unix)'.dependencies]
+# SO_RCVBUFFORCE/SO_SNDBUFFORCE (transport.rs); the version tokio already brings
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 enable-ansi-support = "0.3"
