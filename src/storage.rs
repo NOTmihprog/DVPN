@@ -9,9 +9,9 @@ use serde_json::{Map, Value};
 use tokio::sync::broadcast;
 
 use crate::group::Cert;
-use crate::transport::Endpoint;
 use crate::identity::NodeId;
 use crate::logger::node;
+use crate::transport::Endpoint;
 
 #[derive(Clone, Debug)]
 pub struct PeerRecord {

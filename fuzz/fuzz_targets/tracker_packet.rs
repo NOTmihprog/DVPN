@@ -14,6 +14,6 @@ fn server() -> &'static Mutex<Server> {
 }
 
 fuzz_target!(|data: &[u8]| {
-    let out = server().lock().unwrap().handle(data, "198.51.100.1:4000".parse().unwrap());
+    let out = server().lock().unwrap().handle(data, "198.51.100.1:4000".parse::<std::net::SocketAddr>().unwrap());
     assert!(out.is_empty(), "the tracker answered a forged datagram");
 });

@@ -587,7 +587,12 @@ fe800000000000000000000000000001 02 40 20 80     eth0
 
     #[test]
     fn raw_kinds_parse_and_print() {
-        for (s, k) in [("esp", RawKind::Esp(50)), ("gre", RawKind::Gre(47)), ("raw:253", RawKind::Plain(253)), ("esp:99", RawKind::Esp(99))] {
+        for (s, k) in [
+            ("esp", RawKind::Esp(50)),
+            ("gre", RawKind::Gre(47)),
+            ("raw:253", RawKind::Plain(253)),
+            ("esp:99", RawKind::Esp(99)),
+        ] {
             assert_eq!(s.parse::<RawKind>().unwrap(), k);
             assert_eq!(k.to_string(), s);
         }

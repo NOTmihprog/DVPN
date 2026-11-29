@@ -21,8 +21,8 @@ use blake2::Blake2s256;
 use blake2::digest::Digest;
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
-use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, UnboundKey};
 use hmac::{Mac, SimpleHmac};
+use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, UnboundKey};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 pub const PROTOCOL_NAME: &[u8] = b"Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
@@ -209,11 +209,7 @@ pub struct Transport {
 
 impl Transport {
     fn new(send: [u8; 32], recv: [u8; 32], handshake_hash: [u8; 32]) -> Self {
-        Transport {
-            send: ring_key(&send),
-            recv: ring_key(&recv),
-            handshake_hash,
-        }
+        Transport { send: ring_key(&send), recv: ring_key(&recv), handshake_hash }
     }
 
     /// Encrypts `buf` in place; returns the tag to append.

@@ -879,7 +879,9 @@ impl Node {
             #[cfg(target_os = "linux")]
             if !self.open_raw(&self.group.raw.kinds) {
                 self.raw.lock().failed = true;
-                log::error!("Raw IP | UDP is off ([transport] kinds) and raw sockets cannot be opened: no peer is reachable");
+                log::error!(
+                    "Raw IP | UDP is off ([transport] kinds) and raw sockets cannot be opened: no peer is reachable"
+                );
             }
         }
         self.tasks.spawn(self.clone().link_loop());
@@ -969,8 +971,7 @@ impl Node {
     /// Raw IP to `peer` right away, without waiting `probe_after` for UDP: UDP is off here, or
     /// the peer is reachable over raw IP only (a tracker saw it there: port 0).
     fn raw_now(&self, peer: &NodeId) -> bool {
-        !self.group.raw.udp
-            || matches!(self.storage.endpoint(peer), Some(Endpoint::Udp(a)) if a.port() == 0)
+        !self.group.raw.udp || matches!(self.storage.endpoint(peer), Some(Endpoint::Udp(a)) if a.port() == 0)
     }
 
     /// Raw IP paths to try for `peer` besides `targets` (its UDP ones): every kind to each of
@@ -1044,7 +1045,12 @@ impl Node {
                     && self.transport.raw().is_none()
                     && !self.raw.lock().failed
                     && (self.raw_now(&id)
-                        || self.raw.lock().trying.get(&id).is_some_and(|(t, _)| t.elapsed() >= self.group.raw.probe_after));
+                        || self
+                            .raw
+                            .lock()
+                            .trying
+                            .get(&id)
+                            .is_some_and(|(t, _)| t.elapsed() >= self.group.raw.probe_after));
                 if due && !self.open_raw(&self.group.raw.kinds) {
                     self.raw.lock().failed = true;
                 }
@@ -1317,7 +1323,8 @@ impl Node {
                     continue;
                 };
                 if self.storage.endpoint(&sp.key).is_none_or(|e| !addrs.iter().any(|a| e.reaches_host_of(a))) {
-                    self.storage.set_peer(sp.key, PeerUpdate { endpoint: Some(Some(first.into())), ..Default::default() });
+                    self.storage
+                        .set_peer(sp.key, PeerUpdate { endpoint: Some(Some(first.into())), ..Default::default() });
                 }
                 self.candidates.lock().insert(sp.key, addrs);
                 self.handshake(sp.key, Duration::ZERO).await;
@@ -1422,7 +1429,9 @@ impl Node {
                 }
                 if let crate::config::RawFirewallMode::Insert { family, table, chain } = &self.group.raw.firewall {
                     let protos: Vec<u8> = r.kinds().iter().map(|k| k.proto()).collect();
-                    let fw = tokio::task::block_in_place(|| crate::rawfw::RawFirewall::insert(family, table, chain, &protos));
+                    let fw = tokio::task::block_in_place(|| {
+                        crate::rawfw::RawFirewall::insert(family, table, chain, &protos)
+                    });
                     self.raw.lock().fw = fw.map(Arc::new);
                 }
                 true

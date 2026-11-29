@@ -513,7 +513,9 @@ impl Sender {
 /// says. A server cannot wait for conntrack (clients come to it), so in `conntrack` and
 /// `manual` mode the log says what to open.
 #[cfg(target_os = "linux")]
-fn open_raw(raw: &crate::config::RawConfig) -> (Option<Arc<crate::rawip::RawSockets>>, Option<crate::rawfw::RawFirewall>) {
+fn open_raw(
+    raw: &crate::config::RawConfig,
+) -> (Option<Arc<crate::rawip::RawSockets>>, Option<crate::rawfw::RawFirewall>) {
     if !raw.raw() {
         return (None, None);
     }
@@ -845,7 +847,10 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert!(out[0].0.len() <= init.len(), "answer larger than the request");
         assert!(st.handle(init, from).is_empty(), "replayed handshake answered");
-        assert!(st.handle(init, "198.51.100.9:1".parse::<SocketAddr>().unwrap()).is_empty(), "replay from elsewhere answered");
+        assert!(
+            st.handle(init, "198.51.100.9:1".parse::<SocketAddr>().unwrap()).is_empty(),
+            "replay from elsewhere answered"
+        );
         // a handshake for another tracker
         let other = TrackerKeys::new(Identity::generate().id());
         let (packets, _) = client_hello(&other, &id, 2).unwrap();

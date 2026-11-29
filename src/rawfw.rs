@@ -98,11 +98,15 @@ impl RawFirewall {
             s += &format!("insert rule {f} {t} {c} meta l4proto {{ {protos} }} accept comment \"{COMMENT}\"\n");
         } else if fw.v4 {
             s += &format!("add set {f} {t} {SET4} {{ type ipv4_addr; }}\n");
-            s += &format!("insert rule {f} {t} {c} ip saddr @{SET4} meta l4proto {{ {protos} }} accept comment \"{COMMENT}\"\n");
+            s += &format!(
+                "insert rule {f} {t} {c} ip saddr @{SET4} meta l4proto {{ {protos} }} accept comment \"{COMMENT}\"\n"
+            );
         }
         if fw.v6 && !any {
             s += &format!("add set {f} {t} {SET6} {{ type ipv6_addr; }}\n");
-            s += &format!("insert rule {f} {t} {c} ip6 saddr @{SET6} meta l4proto {{ {protos} }} accept comment \"{COMMENT}\"\n");
+            s += &format!(
+                "insert rule {f} {t} {c} ip6 saddr @{SET6} meta l4proto {{ {protos} }} accept comment \"{COMMENT}\"\n"
+            );
         }
         match nft_script(&s) {
             Ok(()) => {
@@ -143,8 +147,10 @@ impl RawFirewall {
         let Ok(o) = Command::new("nft").args(["-a", "list", "chain", f, t, c]).stderr(Stdio::null()).output() else {
             return;
         };
-        let mut s: String =
-            our_handles(&String::from_utf8_lossy(&o.stdout)).iter().map(|h| format!("delete rule {f} {t} {c} handle {h}\n")).collect();
+        let mut s: String = our_handles(&String::from_utf8_lossy(&o.stdout))
+            .iter()
+            .map(|h| format!("delete rule {f} {t} {c} handle {h}\n"))
+            .collect();
         if !s.is_empty() {
             let _ = nft_script(&s);
         }

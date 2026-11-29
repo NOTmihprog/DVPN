@@ -270,8 +270,10 @@ mod tests {
                 let i = r.socks.iter().position(|s| s.kind == kind && s.v6 == v6).unwrap();
                 let msg = format!("hello {kind} {ip}");
                 r.send(kind, ip, msg.as_bytes()).await;
-                let (range, k, from) =
-                    tokio::time::timeout(std::time::Duration::from_secs(2), r.recv(i, &mut buf)).await.unwrap().unwrap();
+                let (range, k, from) = tokio::time::timeout(std::time::Duration::from_secs(2), r.recv(i, &mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
                 assert_eq!((k, from), (kind, ip));
                 assert_eq!(&buf[range], msg.as_bytes());
             }

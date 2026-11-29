@@ -155,7 +155,9 @@ fn parse_raw(t: &Table) -> anyhow::Result<RawConfig> {
     let mut c = RawConfig::default();
     for old in ["enabled", "kinds"] {
         if t.contains_key(old) {
-            bail!("{old}: the connection types are [transport] kinds now, e.g. kinds = [\"udp\", \"esp\", \"gre\", \"raw:253\"]");
+            bail!(
+                "{old}: the connection types are [transport] kinds now, e.g. kinds = [\"udp\", \"esp\", \"gre\", \"raw:253\"]"
+            );
         }
     }
     let secs = |key: &str, min: u64| -> anyhow::Result<Option<std::time::Duration>> {
@@ -178,7 +180,8 @@ fn parse_raw(t: &Table) -> anyhow::Result<RawConfig> {
         None | Some(Some("conntrack")) => RawFirewallMode::Conntrack,
         Some(Some("manual")) => RawFirewallMode::Manual,
         Some(Some("insert")) => {
-            let spec = chain.ok_or_else(|| anyhow!("firewall = \"insert\" needs firewall_chain, e.g. \"inet filter input\""))??;
+            let spec = chain
+                .ok_or_else(|| anyhow!("firewall = \"insert\" needs firewall_chain, e.g. \"inet filter input\""))??;
             let p: Vec<&str> = spec.split_whitespace().collect();
             match p.as_slice() {
                 [f @ ("inet" | "ip" | "ip6"), t, ch] => {
@@ -1885,7 +1888,10 @@ mod tests {
         );
         let c = with_group("[transport]\nkinds = [\"UDP\"]\n").unwrap();
         assert!(c.raw.udp && !c.raw.raw(), "only UDP: no raw IP");
-        assert_eq!(with_group("[transport.raw]\nfirewall = \"manual\"\n").unwrap().raw.firewall, RawFirewallMode::Manual);
+        assert_eq!(
+            with_group("[transport.raw]\nfirewall = \"manual\"\n").unwrap().raw.firewall,
+            RawFirewallMode::Manual
+        );
         for bad in [
             "firewall = \"insert\"",
             "firewall = \"insert\"\nfirewall_chain = \"filter input\"",
