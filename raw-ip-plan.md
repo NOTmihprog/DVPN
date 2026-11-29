@@ -170,8 +170,8 @@ troubleshooting, api, discovery, README. Тест `netns-raw.sh`: у A `policy d
 ## Проверка на реальных серверах (2026-11-29)
 
 Отдельный тестовый экземпляр рядом с рабочим (своя группа 10.99.0.0/24, TUN `dtest`, порт 7790, свой сервер
-обнаружения на B:6499, `manage_routes = false`, DNS выключен) на A (62.109.29.213, `policy drop` +
-`ct state established,related accept`), B (178.17.60.64) и N (159.194.199.31). На A тестовая таблица nft резала
+обнаружения на B:6499, `manage_routes = false`, DNS выключен) на A (203.0.113.10, `policy drop` +
+`ct state established,related accept`), B (203.0.113.20) и N (203.0.113.30). На A тестовая таблица nft резала
 UDP 7790 (кроме сервера обнаружения).
 
 - **UDP отрезан → ESP по IPv6** к B и N через ~1-2 с после открытия raw-сокетов (после 45 с `LINK_TIMEOUT`

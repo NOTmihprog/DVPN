@@ -793,7 +793,9 @@ mod tests {
         send(&mut st, &c, &TrackerMsg::Close);
         st.forget_idle_groups(GROUP_IDLE);
         assert_eq!(st.store.summary(&g.id()).len(), 1);
-        // a member coming back ends the waiting
+        // a member coming back ends the waiting (its handshake timestamp must be newer than the
+        // last one: they are rounded to ~16.8 ms, an equal one is a replay and gets no answer)
+        std::thread::sleep(Duration::from_millis(20));
         let c = connect_as(&mut st, c.id, "198.51.100.1:4000");
         send(&mut st, &c, &announce);
         st.forget_idle_groups(Duration::ZERO);
