@@ -70,6 +70,21 @@ IPv6, плюс случайное заполнение, которое урез�
 почти везде, включая PPPoE и мобильные сети. Если большие пакеты зависают — уменьшите до 1280. Подробнее —
 [mesh.md](mesh.md#icmp-и-mtu).
 
+## [transport.raw]
+
+```toml
+[transport.raw]                    # необязательна; ниже значения по умолчанию
+enabled = true                     # raw IP (ESP, GRE, raw:N) к соседям, до которых не проходит UDP; Linux
+kinds = ["esp", "gre", "raw:253"]  # какие виды пробовать; esp:N, gre:N, raw:N — свой номер протокола
+probe_after = 8                    # секунд без сессии по UDP до пробы raw IP
+udp_retry = 600                    # как часто сосед на raw-пути пробуется по UDP снова (не меньше 10)
+firewall = "conntrack"             # как пройти файрвол хоста: conntrack, insert или manual
+firewall_chain = "inet filter input"   # для insert: семья, таблица и цепочка, куда вставить правило
+```
+
+Raw-сокеты открываются, только когда они понадобились соседу; нужен `CAP_NET_RAW`. Режимы файрвола, формат на
+проводе и ограничения — [transports.md](transports.md).
+
 ## [[groups]]
 
 Пишется командами `group create`, `group join`, `group restore`; руками менять не нужно.

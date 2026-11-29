@@ -136,9 +136,9 @@ print(msgpack.loads(s.recv(65535)))   # {'type': 'res', 'id': 1, 'res': {'key': 
 
 | `req` | параметры | результат |
 |---|---|---|
-| `status` | | словарь: `key`, `name`, `group`, `group_name`, `admin`, `prefixes` (адреса и подсети из сертификата), `ula` (IPv6-адрес узла в группе), `relay`, `cert_days`, `epoch` (эпоха psk), `servers` (`[{addr, connected}]`), `exit_v4`, `exit_v6` (имя текущего шлюза или nil), `kill_switch`, `exit_paused` (выход временно отключён), `exit_paused_until` (unix-время или nil — до включения), `local_addr`, `uptime_secs` |
+| `status` | | словарь: `key`, `name`, `group`, `group_name`, `admin`, `prefixes` (адреса и подсети из сертификата), `ula` (IPv6-адрес узла в группе), `relay`, `cert_days`, `epoch` (эпоха psk), `servers` (`[{addr, connected}]`), `exit_v4`, `exit_v6` (имя текущего шлюза или nil), `kill_switch`, `exit_paused` (выход временно отключён), `exit_paused_until` (unix-время или nil — до включения), `local_addr`, `uptime_secs`, `raw_enabled` (raw IP разрешён), `raw_sockets` (виды с открытыми raw-сокетами: `["esp", "gre", "raw:253"]`, пусто — ещё не понадобились) |
 | `version` | | `{api, api_min, node, wire}`: версии API, программы узла и протокола на проводе (`"dvpn/4"`) |
-| `neighbors` | | список прямых соседей: `key`, `name`, `endpoint`, `rtt_ms`, `alive`, `session_secs`, `tx_packets`, `tx_bytes`, `rx_packets`, `rx_bytes` |
+| `neighbors` | | список прямых соседей: `key`, `name`, `endpoint` (`ip:port` или `esp 203.0.113.5` для raw IP), `transport` (`udp`, `esp`, `gre`, `raw:N`), `rtt_ms`, `alive`, `session_secs`, `tx_packets`, `tx_bytes`, `rx_packets`, `rx_bytes` |
 | `routes` | | `{"mesh": [{key, name, via, via_name, cost}], "ckr": [{net, to, system}]}` |
 | `path` | `key` | список хопов `[{key, name}]` до участника (последний — он сам) или nil |
 | `ping` | `key` | `{"rtt_ms": 12.3, "via": "direct" \| "relays"}` или nil, если ответа нет за 2 с |
@@ -381,7 +381,7 @@ Invite — секрет: кто его знает, может войти в гр
 | `epoch` | объявлена смена psk или узел на неё перешёл | `epoch` (текущая), `next: {epoch, at}` или nil |
 | `metrics` | раз в `metrics_secs` (только по подписке) | как ответ `get metrics` |
 | `log` | строка журнала узла (только по подписке) | `level` (`error` … `trace`), `time` (unix-секунды с долями), `text` |
-| `peer` | изменилась локальная запись узла (устаревшее, как в v3) | `action`: `add` / `update` / `del`, `key`, `name`, `addr`, `endpoint`, `sub_args` |
+| `peer` | изменилась локальная запись узла (устаревшее, как в v3) | `action`: `add` / `update` / `del`, `key`, `name`, `addr`, `endpoint` (`[ip, port]`, у raw IP порт 0), `transport`, `sub_args` |
 | `server` | сервер обнаружения подключился или отключился | `server: [ip, port]`, `status` |
 | `ping` | новый замер RTT | `key`, `ping` (мс) |
 

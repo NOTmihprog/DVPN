@@ -6,8 +6,11 @@
 #   tracker .1     node A .10     node C .20
 #
 # A drops all UDP to and from C (the tracker still works), so the nodes have to find a raw
-# path. C's firewall is "policy drop" with "ct state established accept": raw packets get in
-# only because C sends its own probes too (raw-ip-plan.md, firewall mode conntrack).
+# path. Both have a host firewall with "policy drop" and "ct state established accept":
+#   A: firewall mode conntrack (the default): raw packets get in only because A sends its own
+#      probes too;
+#   C: firewall = "insert": dvpn puts its rule and a set of peers into C's chain (and removes a
+#      leftover of an earlier run), and takes them out on exit.
 #   1. UDP cut         -> the link comes up over ESP
 #   2. ESP cut too     -> it moves to another raw kind (GRE or raw:253: all are tried at once)
 #   3. UDP open again  -> back to UDP (udp_retry)
@@ -68,8 +71,9 @@ table inet cut {
     chain in { type filter hook input priority 0; ip saddr 203.0.113.20 meta l4proto udp drop; }
 }
 NFT
-# C: like a host firewall, new connections only for the tracker's answers and pings
-nsx c nft -f - <<'NFT'
+# A and C: like a host firewall, new connections only for the tracker's answers, pings and the
+# tunnel
+for n in a c; do nsx $n nft -f - <<'NFT'
 table inet host {
     chain in {
         type filter hook input priority 0; policy drop;
@@ -81,6 +85,9 @@ table inet host {
     }
 }
 NFT
+done
+# a rule of a dvpn that died: removed when C inserts its own
+nsx c nft add rule inet host in meta l4proto 99 accept comment '"dvpn-raw"'
 
 mkdir trk a c
 bg tracker wan "$D" --dir "$W/trk" server -a 203.0.113.1 -p 6485
@@ -92,6 +99,7 @@ printf '\n[servers.main]\naddr = "203.0.113.1"\nport = 6485\nkey = "%s"\n' "$TKE
 inv=$("$D" --dir "$W/a" group invite -n c -a 10.10.44.3 2>/dev/null) || fail "invite"
 "$D" --dir "$W/c" group join "$inv" >/dev/null || fail "join"
 for n in a c; do printf '\n[transport.raw]\nprobe_after = 2\nudp_retry = 15\n' >> $n/config.toml; done
+printf 'firewall = "insert"\nfirewall_chain = "inet host in"\n' >> c/config.toml
 
 for n in a c; do bg "node-$n" $n "$D" --dir "$W/$n" -a 127.0.0.1:9902; done
 for n in a c; do wait_for 10 nsx $n ip -4 addr show dnet || fail "node $n: no tun"; done
@@ -104,7 +112,15 @@ grep -Eq "at new endpoint esp 203\.0\.113\.20" node-a.log || fail "a is not on E
 grep -Eq "at new endpoint esp 203\.0\.113\.10" node-c.log || fail "c is not on ESP"
 nsx a ping -c5 -i0.2 -W1 10.10.44.3 >/dev/null || fail "a -> c over ESP: loss"
 nsx c ping -c3 -i0.2 -W1 10.10.44.1 >/dev/null || fail "c -> a over ESP: loss"
-ok "UDP cut: the link runs over ESP, C's firewall let it in by conntrack"
+ok "UDP cut: the link runs over ESP, past both firewalls (A by conntrack, C by its rule)"
+nsx c nft list chain inet host in | grep -q 'saddr @dvpn_raw4 .*accept comment "dvpn-raw"' || fail "c: no dvpn-raw rule in its chain"
+nsx c nft list set inet host dvpn_raw4 | grep -q '203.0.113.10' || fail "c: a is not in the set of raw peers"
+! nsx c nft list chain inet host in | grep -q 'l4proto 99' || fail "c: the leftover rule is still there"
+ok "firewall = insert: C's chain has the rule, the set has A"
+dv() { n=$1; shift; nsx "$n" "$D" --dir "$W/$n" -a 127.0.0.1:9902 "$@"; }
+dv a status 2>&1 | grep -q 'raw IP    on, sockets open: esp, gre, raw:253' || fail "status: $(dv a status 2>&1)"
+dv a neighbors 2>&1 | grep -q '| esp 203.0.113.20 ' || fail "neighbors: $(dv a neighbors 2>&1)"
+ok "dvpn status and neighbors show the raw path"
 if command -v iperf3 >/dev/null; then
     bg iperf c iperf3 -s -1 -B 10.10.44.3
     wait_for 5 nsx c sh -c 'ss -ltn | grep -q 10.10.44.3:5201' || fail "iperf3 server"
@@ -125,4 +141,11 @@ wait_for 40 grep -Eq "at new endpoint 203\.0\.113\.20:[0-9]+" node-a.log || fail
 wait_for 10 nsx a ping -c1 -W1 10.10.44.3 || fail "a -> c back on UDP: no ping"
 nsx a ping -c3 -i0.2 -W1 10.10.44.3 >/dev/null || fail "a -> c back on UDP: loss"
 ok "UDP open again: back to UDP"
+
+for p in $PIDS; do kill "$p" 2>/dev/null || true; done
+wait 2>/dev/null || true
+PIDS=""
+! nsx c nft list chain inet host in | grep -q dvpn-raw || fail "c: the dvpn-raw rule stayed after exit"
+! nsx c nft list set inet host dvpn_raw4 >/dev/null 2>&1 || fail "c: the set stayed after exit"
+ok "on exit the rule and the set are gone"
 echo PASS

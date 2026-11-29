@@ -81,6 +81,20 @@ pub struct RawConfig {
     pub probe_after: std::time::Duration,
     /// How often a peer on a raw path is tried over UDP again.
     pub udp_retry: std::time::Duration,
+    pub firewall: RawFirewallMode,
+}
+
+/// `[transport.raw] firewall`: how raw packets get past this host's firewall (doc/transports.md).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RawFirewallMode {
+    /// Nothing is changed: our own probes open conntrack entries the answers come back through
+    /// (`ct state established accept`); a hint in the log when a probe gets no answer.
+    Conntrack,
+    /// An accept rule (and a set of peer addresses) inserted into the user's chain, as
+    /// `family table chain` (`firewall_chain`), removed on exit.
+    Insert { family: String, table: String, chain: String },
+    /// The user opened the protocols; the hint in the log still comes.
+    Manual,
 }
 
 impl Default for RawConfig {
@@ -91,6 +105,7 @@ impl Default for RawConfig {
             kinds: vec![RawKind::Esp(50), RawKind::Gre(47), RawKind::Plain(253)],
             probe_after: std::time::Duration::from_secs(8),
             udp_retry: std::time::Duration::from_secs(600),
+            firewall: RawFirewallMode::Conntrack,
         }
     }
 }
@@ -124,6 +139,22 @@ fn parse_raw(t: &Table) -> anyhow::Result<RawConfig> {
     if let Some(d) = secs("udp_retry", 10)? {
         c.udp_retry = d;
     }
+    let chain = t.get("firewall_chain").map(|v| v.as_str().ok_or_else(|| anyhow!("firewall_chain: expected a string")));
+    c.firewall = match t.get("firewall").map(|v| v.as_str()) {
+        None | Some(Some("conntrack")) => RawFirewallMode::Conntrack,
+        Some(Some("manual")) => RawFirewallMode::Manual,
+        Some(Some("insert")) => {
+            let spec = chain.ok_or_else(|| anyhow!("firewall = \"insert\" needs firewall_chain, e.g. \"inet filter input\""))??;
+            let p: Vec<&str> = spec.split_whitespace().collect();
+            match p.as_slice() {
+                [f @ ("inet" | "ip" | "ip6"), t, ch] => {
+                    RawFirewallMode::Insert { family: (*f).into(), table: (*t).into(), chain: (*ch).into() }
+                }
+                _ => bail!("firewall_chain: expected \"<inet|ip|ip6> <table> <chain>\", e.g. \"inet filter input\""),
+            }
+        }
+        _ => bail!("firewall: expected \"conntrack\", \"insert\" or \"manual\""),
+    };
     Ok(c)
 }
 
@@ -1798,6 +1829,37 @@ mod tests {
         );
         assert!(with_group("[gateway]\n").is_err(), "wan is required");
         assert!(with_group("[gateway]\nwan = [\"eth0\"]\nnat = true\n").is_err());
+    }
+
+    #[test]
+    fn transport_raw() {
+        use crate::transport::RawKind;
+        let c = with_group("").unwrap();
+        assert!(c.raw.enabled && c.raw.firewall == RawFirewallMode::Conntrack);
+        assert_eq!(c.raw.kinds, vec![RawKind::Esp(50), RawKind::Gre(47), RawKind::Plain(253)]);
+        let c = with_group(
+            "[transport.raw]\nenabled = false\nkinds = [\"gre\", \"esp:99\", \"gre\"]\nprobe_after = 3\nudp_retry = 60\n\
+             firewall = \"insert\"\nfirewall_chain = \"inet filter input\"\n",
+        )
+        .unwrap();
+        assert!(!c.raw.enabled);
+        assert_eq!(c.raw.kinds, vec![RawKind::Gre(47), RawKind::Esp(99)], "duplicates dropped, order kept");
+        assert_eq!((c.raw.probe_after.as_secs(), c.raw.udp_retry.as_secs()), (3, 60));
+        assert_eq!(
+            c.raw.firewall,
+            RawFirewallMode::Insert { family: "inet".into(), table: "filter".into(), chain: "input".into() }
+        );
+        assert_eq!(with_group("[transport.raw]\nfirewall = \"manual\"\n").unwrap().raw.firewall, RawFirewallMode::Manual);
+        for bad in [
+            "firewall = \"insert\"",
+            "firewall = \"insert\"\nfirewall_chain = \"filter input\"",
+            "firewall = \"open\"",
+            "kinds = [\"raw\"]",
+            "udp_retry = 5",
+            "probe_after = 0",
+        ] {
+            assert!(with_group(&format!("[transport.raw]\n{bad}\n")).is_err(), "{bad}");
+        }
     }
 
     #[test]

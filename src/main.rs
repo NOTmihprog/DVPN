@@ -1273,6 +1273,12 @@ fn main() {
             println!("addresses {}, {}", s.prefixes.join(", "), s.ula);
             println!("relay     {}   certificate valid {} more days", yes_no(s.relay), s.cert_days);
             println!("socket    {}", dash(s.local_addr));
+            let raw = match (s.raw_enabled, s.raw_sockets.is_empty()) {
+                (false, _) => "off".to_owned(),
+                (true, true) => "on, not needed so far".to_owned(),
+                (true, false) => format!("on, sockets open: {}", s.raw_sockets.join(", ")),
+            };
+            println!("raw IP    {raw}");
             for t in &s.servers {
                 println!("tracker   {} {}", t.addr, if t.connected { "connected" } else { "not connected" });
             }

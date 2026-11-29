@@ -135,7 +135,15 @@ struct RawState {
     last_udp: HashMap<NodeId, SocketAddr>,
     /// Opening the sockets failed (no CAP_NET_RAW): not tried again.
     failed: bool,
+    /// Peers we told the log about: raw probes get no answer (the firewall hint).
+    hinted: std::collections::HashSet<NodeId>,
+    /// `firewall = "insert"`: our rule in the user's chain.
+    #[cfg(target_os = "linux")]
+    fw: Option<Arc<crate::rawfw::RawFirewall>>,
 }
+
+/// Raw probes to a peer without an answer this long make the log suggest a firewall rule.
+const RAW_HINT_AFTER: Duration = Duration::from_secs(30);
 
 type EpochPsk = (u32, [u8; 32]);
 
@@ -930,6 +938,20 @@ impl Node {
         }
     }
 
+    /// `[transport.raw] enabled`, and on a system that has raw IP.
+    pub fn raw_enabled(&self) -> bool {
+        cfg!(target_os = "linux") && self.group.raw.enabled
+    }
+
+    /// The raw kinds whose sockets are open.
+    pub fn raw_sockets(&self) -> Vec<String> {
+        #[cfg(target_os = "linux")]
+        if let Some(r) = self.transport.raw() {
+            return r.kinds().iter().map(|k| k.to_string()).collect();
+        }
+        Vec::new()
+    }
+
     /// Raw IP paths to try for `peer` besides `targets` (its UDP ones): every kind to each of
     /// their hosts, once the peer has gone `probe_after` without a session and the sockets are
     /// open (`raw_tick`).
@@ -947,11 +969,46 @@ impl Node {
                 }
             }
             ips.sort_by_key(|ip| ip.is_ipv4()); // IPv6 first, as for UDP
+            if let Some(fw) = self.raw.lock().fw.clone() {
+                let ips = ips.clone();
+                tokio::task::spawn_blocking(move || ips.into_iter().for_each(|ip| fw.allow(ip)));
+            }
             let kinds = r.kinds();
             return ips.iter().flat_map(|ip| kinds.iter().map(|k| Endpoint::Raw(*k, *ip))).collect();
         }
         let _ = (peer, targets);
         Vec::new()
+    }
+
+    /// Raw probes to `id` got no answer for a while: once per peer, what a firewall on this
+    /// host would need (the other end may need the same).
+    #[cfg(target_os = "linux")]
+    fn raw_hint(&self, id: NodeId) {
+        use crate::config::RawFirewallMode;
+        let Some(r) = self.transport.raw() else { return };
+        let mut st = self.raw.lock();
+        let late = st.trying.get(&id).is_some_and(|(t, _)| t.elapsed() >= self.group.raw.probe_after + RAW_HINT_AFTER);
+        if !late || st.fw.is_some() || !st.hinted.insert(id) {
+            return;
+        }
+        drop(st);
+        let Some(ip) = self.storage.endpoint(&id).map(|e| e.ip()) else { return };
+        let mut protos: Vec<u8> = r.kinds().iter().map(|k| k.proto()).collect();
+        protos.sort_unstable();
+        protos.dedup();
+        let protos = protos.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ");
+        let saddr = if ip.is_ipv4() { "ip" } else { "ip6" };
+        let rule = format!("nft insert rule inet filter input {saddr} saddr {ip} meta l4proto {{ {protos} }} accept");
+        match &self.group.raw.firewall {
+            RawFirewallMode::Manual => log::info!(
+                "Raw IP | no answer from {} over raw IP at {ip}: check that the firewall here (and there) lets in protocols {protos}, e.g. {rule}",
+                node(id)
+            ),
+            _ => log::info!(
+                "Raw IP | no answer from {} over raw IP at {ip}. If a firewall here drops it, allow it (or [transport.raw] firewall = \"insert\"): {rule}",
+                node(id)
+            ),
+        }
     }
 
     /// Raw IP for one peer, from the link loop: opens the sockets once a peer without a session
@@ -968,10 +1025,15 @@ impl Node {
                 if due && !self.open_raw(&self.group.raw.kinds) {
                     self.raw.lock().failed = true;
                 }
+                self.raw_hint(id);
             }
             return;
         }
-        self.raw.lock().trying.remove(&id);
+        {
+            let mut st = self.raw.lock();
+            st.trying.remove(&id);
+            st.hinted.remove(&id);
+        }
         if !matches!(self.storage.endpoint(&id), Some(Endpoint::Raw(..))) {
             self.raw.lock().udp_next.remove(&id);
             return;
@@ -1318,6 +1380,11 @@ impl Node {
                 }
                 let kinds: Vec<String> = r.kinds().iter().map(|k| k.to_string()).collect();
                 log::info!("Raw IP | sockets open: {}", kinds.join(", "));
+                if let crate::config::RawFirewallMode::Insert { family, table, chain } = &self.group.raw.firewall {
+                    let protos: Vec<u8> = r.kinds().iter().map(|k| k.proto()).collect();
+                    let fw = tokio::task::block_in_place(|| crate::rawfw::RawFirewall::insert(family, table, chain, &protos));
+                    self.raw.lock().fw = fw.map(Arc::new);
+                }
                 true
             }
             Err(e) => {
@@ -2279,6 +2346,13 @@ impl Node {
     /// the trackers again after the goodbye.
     pub async fn shutdown(&self) {
         self.tasks.stop().await;
+        #[cfg(target_os = "linux")]
+        {
+            let fw = self.raw.lock().fw.take();
+            if let Some(fw) = fw {
+                tokio::task::block_in_place(|| fw.remove());
+            }
+        }
         tokio::task::block_in_place(|| self.system.lock().clear());
         for c in &self.clients {
             if let Some(p) = c.close() {

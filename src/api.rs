@@ -743,6 +743,7 @@ fn event_value(e: &Event) -> Value {
             ("name", opt_str(record.name.clone())),
             ("addr", opt_str(record.addr.map(|a| a.to_string()))),
             ("endpoint", addr_value(endpoint.map(|e| e.addr()))),
+            ("transport", opt_str(endpoint.map(|e| e.transport()))),
             ("sub_args", sub_args_value(record)),
         ]),
         Event::Server { addr, connected } => {
@@ -2078,6 +2079,8 @@ impl Api {
                     ("ula", crate::ckr::ula_addr(&n.group_id(), &storage.self_id()).to_string().into()),
                     ("epoch", n.psk_epoch().0.into()),
                     ("uptime_secs", n.metrics.uptime_secs().into()),
+                    ("raw_enabled", n.raw_enabled().into()),
+                    ("raw_sockets", Value::Array(n.raw_sockets().into_iter().map(Value::from).collect())),
                 ])
             }
             "neighbors" => Value::Array(page_of(
@@ -2092,6 +2095,7 @@ impl Api {
                             ("key", id.to_string().into()),
                             ("name", opt_str(storage.name(&id))),
                             ("endpoint", opt_str(ep.map(|e| e.to_string()))),
+                            ("transport", opt_str(ep.map(|e| e.transport()))),
                             ("rtt_ms", rtt.map_or(Value::Nil, Value::from)),
                             ("alive", alive.into()),
                             ("session_secs", age.as_secs().into()),

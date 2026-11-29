@@ -50,6 +50,12 @@ pub struct Status {
     pub exit_paused_until: Option<u64>,
     pub local_addr: Option<String>,
     pub uptime_secs: u64,
+    /// Raw IP paths (`[transport.raw]`) allowed, and the kinds whose sockets are open (empty
+    /// until a peer needs them).
+    #[serde(default)]
+    pub raw_enabled: bool,
+    #[serde(default)]
+    pub raw_sockets: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -64,6 +70,9 @@ pub struct Neighbor {
     pub key: String,
     pub name: Option<String>,
     pub endpoint: Option<String>,
+    /// `udp`, `esp`, `gre`, `raw:N`.
+    #[serde(default)]
+    pub transport: Option<String>,
     pub rtt_ms: Option<f64>,
     pub alive: bool,
     pub session_secs: u64,

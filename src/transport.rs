@@ -206,6 +206,14 @@ impl Endpoint {
         }
     }
 
+    /// `udp`, or the raw kind (`esp`, `gre`, `raw:253`), as the API and the CLI show it.
+    pub fn transport(&self) -> String {
+        match self {
+            Endpoint::Udp(_) => "udp".into(),
+            Endpoint::Raw(k, _) => k.to_string(),
+        }
+    }
+
     /// Whether this is the UDP address `a` or a raw path to its host.
     pub fn reaches_host_of(&self, a: &SocketAddr) -> bool {
         match self {

@@ -155,6 +155,7 @@ cargo build --release --target x86_64-pc-windows-gnu   # нужен mingw-w64
 | TUN, адреса на нём | root или `CAP_NET_ADMIN`; модуль `tun` (есть почти везде, `/dev/net/tun`) |
 | системные маршруты и `ip rule` ([routing.md](routing.md#системные-маршруты)), флаг multicast для mDNS | `ip` (iproute2) |
 | шлюз и ACL ([exit.md](exit.md#узел-шлюз-gateway), [acl.md](acl.md)) | `nft` (nftables) |
+| raw IP (ESP, GRE) к соседям, до которых не проходит UDP ([transports.md](transports.md)) | root или `CAP_NET_RAW`; `nft` для `firewall = "insert"` |
 | пересылка на шлюзе | запись в `/proc/sys` (root) |
 | split DNS для `.dvpn` | systemd-resolved и `resolvectl` (необязательно) |
 
