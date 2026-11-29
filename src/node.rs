@@ -26,7 +26,7 @@ use crate::router::{
 use crate::state::{Body, Entry, Membership, StateStore, SyncMsg, record_key};
 use crate::storage::{Event, PeerStorage, PeerUpdate};
 use crate::tracker_client::{Output, TrackerClient};
-use crate::transport::Transport;
+use crate::transport::{Endpoint, Transport};
 
 /// While there is no session, a handshake is sent this often (it also punches NATs).
 const PUNCH_INTERVAL: Duration = Duration::from_secs(1);
@@ -67,7 +67,7 @@ const EPOCH_GRACE_MS: u64 = 10 * 60 * 1000;
 /// A neighbour with a direct session, for diagnostics.
 pub struct DirectLink {
     pub peer: NodeId,
-    pub endpoint: Option<SocketAddr>,
+    pub endpoint: Option<Endpoint>,
     pub rtt_ms: Option<f64>,
     pub alive: bool,
     pub age: Duration,
@@ -863,12 +863,12 @@ impl Node {
     /// candidate addresses at once (happy eyeballs, IPv6 first): the first that answers becomes
     /// the endpoint (`roam`), copies arriving elsewhere are dropped as replays.
     async fn handshake(&self, peer: NodeId, min_interval: Duration) {
-        let mut targets: Vec<SocketAddr> = self.storage.route_by_id(&peer).map(|r| r.endpoint).into_iter().collect();
+        let mut targets: Vec<Endpoint> = self.storage.route_by_id(&peer).map(|r| r.endpoint).into_iter().collect();
         if self.links.current(&peer).is_none() {
             let fam = self.transport.families();
             for c in self.candidates.lock().get(&peer).into_iter().flatten() {
-                if fam.reaches(c) && !targets.contains(c) {
-                    targets.push(*c);
+                if fam.reaches(c) && !targets.contains(&Endpoint::Udp(*c)) {
+                    targets.push(Endpoint::Udp(*c));
                 }
             }
         }
@@ -1086,8 +1086,8 @@ impl Node {
                     log::debug!("Static | {}: no reachable address", node(sp.key));
                     continue;
                 };
-                if self.storage.endpoint(&sp.key).is_none_or(|e| !addrs.contains(&e)) {
-                    self.storage.set_peer(sp.key, PeerUpdate { endpoint: Some(Some(first)), ..Default::default() });
+                if self.storage.endpoint(&sp.key).is_none_or(|e| !addrs.iter().any(|a| e.reaches_host_of(a))) {
+                    self.storage.set_peer(sp.key, PeerUpdate { endpoint: Some(Some(first.into())), ..Default::default() });
                 }
                 self.candidates.lock().insert(sp.key, addrs);
                 self.handshake(sp.key, Duration::ZERO).await;
@@ -1165,21 +1165,21 @@ impl Node {
                     let out = c.handle(&buf[..n], from, &self.storage);
                     self.send_tracker(c, out).await;
                 }
-                None => self.handle_peer_packet(&mut buf[..n], from).await,
+                None => self.handle_peer_packet(&mut buf[..n], Endpoint::Udp(from)).await,
             }
         }
     }
 
     /// The peer proved its identity with a packet from `from`: that is where it is now
     /// (roaming, NAT port change). Unauthenticated packets never move an endpoint.
-    fn roam(&self, peer: NodeId, from: SocketAddr) {
+    fn roam(&self, peer: NodeId, from: Endpoint) {
         if self.storage.route_by_id(&peer).map(|r| r.endpoint) != Some(from) {
             log::info!("Link | peer {} at new endpoint {from}", node(peer));
             self.storage.set_peer(peer, PeerUpdate { endpoint: Some(Some(from)), ..Default::default() });
         }
     }
 
-    async fn handle_peer_packet(&self, packet: &mut [u8], from: SocketAddr) {
+    async fn handle_peer_packet(&self, packet: &mut [u8], from: Endpoint) {
         let storage = &self.storage;
         let len = packet.len();
         match self.links.receive(packet) {

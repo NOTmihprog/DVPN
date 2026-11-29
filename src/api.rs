@@ -239,7 +239,7 @@ mod watch {
     #[derive(Clone, Debug, Default, PartialEq)]
     pub struct Snapshot {
         /// Direct links: alive, endpoint.
-        pub neighbors: HashMap<NodeId, (bool, Option<SocketAddr>)>,
+        pub neighbors: HashMap<NodeId, (bool, Option<crate::transport::Endpoint>)>,
         /// Destination -> first hop.
         pub routes: HashMap<NodeId, NodeId>,
         /// Gateways in use (IPv4, IPv6), kill switch blocking (IPv4, IPv6).
@@ -325,7 +325,7 @@ mod watch {
             };
             let mut f = who(&k, name);
             f.push(("state", state.into()));
-            f.push(("endpoint", ep(is.and_then(|(_, e)| *e))));
+            f.push(("endpoint", ep(is.and_then(|(_, e)| e.map(|e| e.addr())))));
             out.push(event("neighbor", f));
         }
 
@@ -417,7 +417,7 @@ mod watch {
                     .to_owned(),
                 )
             };
-            let ep = |p: u16| Some(SocketAddr::from(([192, 0, 2, 1], p)));
+            let ep = |p: u16| Some(crate::transport::Endpoint::Udp(SocketAddr::from(([192, 0, 2, 1], p))));
             let member = |n: &str, revoked| MemberState { name: n.into(), prefixes: vec![], roles: 0, revoked };
             let mut old = Snapshot::default();
             old.neighbors.insert(a, (true, ep(1)));
@@ -742,7 +742,7 @@ fn event_value(e: &Event) -> Value {
             ("key", record.peer_id.to_string().into()),
             ("name", opt_str(record.name.clone())),
             ("addr", opt_str(record.addr.map(|a| a.to_string()))),
-            ("endpoint", addr_value(*endpoint)),
+            ("endpoint", addr_value(endpoint.map(|e| e.addr()))),
             ("sub_args", sub_args_value(record)),
         ]),
         Event::Server { addr, connected } => {
@@ -2025,7 +2025,7 @@ impl Api {
                 let arg = field(p, "arg").and_then(Value::as_str).ok_or_else(|| bad_param("arg", "missing"))?;
                 rec()?.and_then(|(_, r, _)| r.sub_args?.get(arg).map(json_to_mp)).unwrap_or(Value::Nil)
             }
-            "peer_endpoint" => addr_value(rec()?.and_then(|(_, _, e)| e)),
+            "peer_endpoint" => addr_value(rec()?.and_then(|(_, _, e)| e).map(|e| e.addr())),
             "peer_status" => rec()?.is_some_and(|(_, _, e)| e.is_some()).into(),
             "peer_ping" => storage.rtt_ms(&self.peer_arg(p)?).unwrap_or(0.0).into(),
             // Encryption is always on; this tells whether a Noise session is up.
@@ -2206,7 +2206,7 @@ impl Api {
         let endpoint = match field(p, "endpoint") {
             None => None,
             Some(v) => match parse_addr(v) {
-                Some(a) => Some(a),
+                Some(a) => Some(crate::transport::Endpoint::Udp(a)),
                 None => return Err(ApiError::new("endpoint_validate_error", "endpoint: expected [ip, port]")),
             },
         };

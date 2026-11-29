@@ -324,9 +324,9 @@ impl TrackerClient {
             return false;
         }
         if storage.is_self(&peer) {
-            if storage.endpoint(&peer) != Some(addr) {
+            if storage.endpoint(&peer) != Some(addr.into()) {
                 log::info!("{} New self endpoint {addr}", self.log_prefix);
-                storage.set_peer(peer, PeerUpdate { endpoint: Some(Some(addr)), ..Default::default() });
+                storage.set_peer(peer, PeerUpdate { endpoint: Some(Some(addr.into())), ..Default::default() });
             }
             return false;
         }
@@ -343,7 +343,7 @@ impl TrackerClient {
             update.name = None;
             update.addr = None;
         }
-        if storage.endpoint(&peer) == Some(addr) {
+        if storage.endpoint(&peer) == Some(addr.into()) {
             log::debug!("{} Peer {} receive endpoint {addr}", self.log_prefix, node(peer));
         } else if storage.link_alive(&peer, LIVE_LINK) {
             // The direct link works; behind some NATs the peer's real port differs from what the
@@ -351,7 +351,7 @@ impl TrackerClient {
             log::debug!("{} Peer {} endpoint {addr} ignored, link alive", self.log_prefix, node(peer));
         } else {
             log::info!("{} Peer {} new endpoint {addr}", self.log_prefix, node(peer));
-            update.endpoint = Some(Some(addr));
+            update.endpoint = Some(Some(addr.into()));
         }
         if update.name.is_some() || update.endpoint.is_some() {
             storage.set_peer(peer, update);

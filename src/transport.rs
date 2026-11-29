@@ -143,6 +143,74 @@ pub fn protect_socket(sock: &UdpSocket, protect: Option<&Protect>) -> io::Result
     if ok { Ok(()) } else { Err(io::Error::other("the socket could not be protected from the VPN")) }
 }
 
+/// A raw IP framing (`raw-ip-plan.md`): IP protocol number and what goes in front of the
+/// datagram. ESP: SPI and sequence number; GRE: a header of 4 zero bytes; plain: nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RawKind {
+    Esp(u8),
+    Gre(u8),
+    Plain(u8),
+}
+
+impl std::fmt::Display for RawKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            RawKind::Esp(50) => f.write_str("esp"),
+            RawKind::Gre(47) => f.write_str("gre"),
+            RawKind::Esp(p) => write!(f, "esp:{p}"),
+            RawKind::Gre(p) => write!(f, "gre:{p}"),
+            RawKind::Plain(p) => write!(f, "raw:{p}"),
+        }
+    }
+}
+
+/// Where a peer is reached: a UDP address, or an IP address over a raw IP framing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Endpoint {
+    Udp(SocketAddr),
+    Raw(RawKind, IpAddr),
+}
+
+impl Endpoint {
+    pub fn ip(&self) -> IpAddr {
+        match self {
+            Endpoint::Udp(a) => a.ip(),
+            Endpoint::Raw(_, ip) => *ip,
+        }
+    }
+
+    /// As an address for the API and the like: raw ones with port 0.
+    pub fn addr(&self) -> SocketAddr {
+        match self {
+            Endpoint::Udp(a) => *a,
+            Endpoint::Raw(_, ip) => SocketAddr::new(*ip, 0),
+        }
+    }
+
+    /// Whether this is the UDP address `a` or a raw path to its host.
+    pub fn reaches_host_of(&self, a: &SocketAddr) -> bool {
+        match self {
+            Endpoint::Udp(e) => e == a,
+            Endpoint::Raw(_, ip) => *ip == a.ip(),
+        }
+    }
+}
+
+impl From<SocketAddr> for Endpoint {
+    fn from(a: SocketAddr) -> Self {
+        Endpoint::Udp(a)
+    }
+}
+
+impl std::fmt::Display for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Endpoint::Udp(a) => write!(f, "{a}"),
+            Endpoint::Raw(k, ip) => write!(f, "{k} {ip}"),
+        }
+    }
+}
+
 pub struct Transport {
     sock: ArcSwap<UdpSocket>,
     families: Families,
@@ -217,7 +285,14 @@ impl Transport {
         self.sock.load().local_addr()
     }
 
-    pub async fn send_to(&self, buf: &[u8], addr: SocketAddr) {
+    pub async fn send_to(&self, buf: &[u8], to: impl Into<Endpoint>) {
+        let addr = match to.into() {
+            Endpoint::Udp(a) => a,
+            raw @ Endpoint::Raw(..) => {
+                log::trace!("Transport | no raw IP transport for {raw}");
+                return;
+            }
+        };
         let Some(to) = wire_addr(self.families, addr) else {
             log::trace!("Transport | {addr} not reachable from this socket");
             return;

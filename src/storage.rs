@@ -9,6 +9,7 @@ use serde_json::{Map, Value};
 use tokio::sync::broadcast;
 
 use crate::group::Cert;
+use crate::transport::Endpoint;
 use crate::identity::NodeId;
 use crate::logger::node;
 
@@ -51,7 +52,7 @@ impl std::error::Error for ResolveError {}
 pub struct PeerUpdate {
     pub name: Option<Option<String>>,
     pub addr: Option<Option<Ipv4Addr>>,
-    pub endpoint: Option<Option<SocketAddr>>,
+    pub endpoint: Option<Option<Endpoint>>,
     pub sub_args: Option<Option<Map<String, Value>>>,
 }
 
@@ -81,7 +82,7 @@ impl Action {
 
 #[derive(Clone, Debug)]
 pub enum Event {
-    Peer { action: Action, record: PeerRecord, endpoint: Option<SocketAddr> },
+    Peer { action: Action, record: PeerRecord, endpoint: Option<Endpoint> },
     Server { addr: SocketAddr, connected: bool },
     Ping { peer_id: NodeId, ms: f64 },
 }
@@ -103,7 +104,7 @@ impl Link {
 
 struct Peer {
     rec: PeerRecord,
-    endpoint: Option<SocketAddr>,
+    endpoint: Option<Endpoint>,
     link: Link,
 }
 
@@ -117,7 +118,7 @@ struct Inner {
     self_id: NodeId,
     order: Vec<NodeId>,
     peers: HashMap<NodeId, Peer>,
-    by_endpoint: HashMap<SocketAddr, NodeId>,
+    by_endpoint: HashMap<Endpoint, NodeId>,
     by_addr: HashMap<Ipv4Addr, NodeId>,
 }
 
@@ -133,7 +134,7 @@ impl Inner {
         }
     }
 
-    fn set_endpoint(&mut self, id: NodeId, endpoint: Option<SocketAddr>) {
+    fn set_endpoint(&mut self, id: NodeId, endpoint: Option<Endpoint>) {
         let Some(p) = self.peers.get_mut(&id) else { return };
         if p.endpoint == endpoint {
             return;
@@ -158,7 +159,7 @@ impl Inner {
 /// A route to a peer, as needed by the packet path.
 pub struct Route {
     pub peer_id: NodeId,
-    pub endpoint: SocketAddr,
+    pub endpoint: Endpoint,
 }
 
 /// Everything the packet path reads, rebuilt (under the write lock) whenever peers,
@@ -291,12 +292,12 @@ impl PeerStorage {
         true
     }
 
-    pub fn get(&self, id: &NodeId) -> Option<(PeerRecord, Option<SocketAddr>)> {
+    pub fn get(&self, id: &NodeId) -> Option<(PeerRecord, Option<Endpoint>)> {
         let inner = self.inner.read();
         inner.peers.get(id).map(|p| (p.rec.clone(), p.endpoint))
     }
 
-    pub fn list(&self) -> Vec<(PeerRecord, Option<SocketAddr>)> {
+    pub fn list(&self) -> Vec<(PeerRecord, Option<Endpoint>)> {
         let inner = self.inner.read();
         inner.order.iter().map(|id| (inner.peers[id].rec.clone(), inner.peers[id].endpoint)).collect()
     }
@@ -319,7 +320,7 @@ impl PeerStorage {
         self.inner.try_read()?.peers.get(id).and_then(|p| p.rec.name.clone())
     }
 
-    pub fn endpoint(&self, id: &NodeId) -> Option<SocketAddr> {
+    pub fn endpoint(&self, id: &NodeId) -> Option<Endpoint> {
         self.inner.read().peers.get(id).and_then(|p| p.endpoint)
     }
 
@@ -407,7 +408,7 @@ mod tests {
         let s = PeerStorage::new(me);
         let other = NodeId::random();
         let ip = Ipv4Addr::new(10, 0, 0, 2);
-        let ep: SocketAddr = "1.2.3.4:5000".parse().unwrap();
+        let ep = Endpoint::Udp("1.2.3.4:5000".parse().unwrap());
         s.set_peer(other, PeerUpdate { addr: Some(Some(ip)), ..Default::default() });
         assert!(s.route_by_addr(ip).is_none(), "no endpoint yet");
         assert_eq!(s.peer_addr(&other), Some(ip), "the address is known without an endpoint");
@@ -428,7 +429,7 @@ mod tests {
         let s = PeerStorage::new(me);
         let other = NodeId::random();
         let (ip, ip2) = (Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 0, 0, 3));
-        let ep: SocketAddr = "1.2.3.4:5000".parse().unwrap();
+        let ep = Endpoint::Udp("1.2.3.4:5000".parse().unwrap());
         s.set_peer(other, PeerUpdate { addr: Some(Some(ip)), endpoint: Some(Some(ep)), ..Default::default() });
         assert!(s.route_by_addr(ip).is_some());
 
@@ -437,7 +438,7 @@ mod tests {
         assert_eq!(s.route_by_addr(ip2).unwrap().peer_id, other);
         assert_eq!(s.peer_addr(&other), Some(ip2));
 
-        let ep2: SocketAddr = "5.6.7.8:9000".parse().unwrap();
+        let ep2 = Endpoint::Udp("5.6.7.8:9000".parse().unwrap());
         s.set_peer(other, PeerUpdate { endpoint: Some(Some(ep2)), ..Default::default() });
         assert_eq!(s.route_by_id(&other).unwrap().endpoint, ep2, "roaming reaches the view");
         s.del_endpoint(&other);
@@ -479,7 +480,7 @@ mod tests {
     fn endpoint_moves_between_peers() {
         let s = PeerStorage::new(NodeId::random());
         let (a, b) = (NodeId::random(), NodeId::random());
-        let ep: SocketAddr = "1.2.3.4:5000".parse().unwrap();
+        let ep = Endpoint::Udp("1.2.3.4:5000".parse().unwrap());
         s.set_peer(a, PeerUpdate { endpoint: Some(Some(ep)), ..Default::default() });
         s.set_peer(b, PeerUpdate { endpoint: Some(Some(ep)), ..Default::default() });
         assert_eq!(s.route_by_id(&b).unwrap().endpoint, ep);
@@ -496,7 +497,7 @@ mod bench {
         let (mut ips, mut ids) = (Vec::new(), Vec::new());
         for i in 0..n {
             let ip = Ipv4Addr::new(10, 0, 0, i + 2);
-            let ep: SocketAddr = format!("192.0.2.{}:{}", i + 1, 5000 + i as u16).parse().unwrap();
+            let ep = Endpoint::Udp(format!("192.0.2.{}:{}", i + 1, 5000 + i as u16).parse().unwrap());
             let id = NodeId::random();
             s.set_peer(id, PeerUpdate { addr: Some(Some(ip)), endpoint: Some(Some(ep)), ..Default::default() });
             ips.push(ip);
@@ -536,7 +537,7 @@ mod bench {
                 let mut port = 6000u16;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     port = port.wrapping_add(1).max(6000);
-                    let ep = SocketAddr::from(([198, 51, 100, 1], port));
+                    let ep = Endpoint::Udp(SocketAddr::from(([198, 51, 100, 1], port)));
                     s.set_peer(id, PeerUpdate { endpoint: Some(Some(ep)), ..Default::default() });
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
