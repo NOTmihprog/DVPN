@@ -249,6 +249,9 @@ pub struct Node {
     last_routing_sync: parking_lot::Mutex<HashMap<NodeId, Instant>>,
     /// Misbehaving neighbours: their ROUTING and STATE messages are ignored for a while.
     scores: parking_lot::Mutex<Scores>,
+    /// Neighbours' summaries of records and of LSAs, put together from their chunks.
+    record_rounds: parking_lot::Mutex<crate::state::SummaryRounds<NodeId>>,
+    lsa_rounds: parking_lot::Mutex<crate::rounds::Rounds<NodeId, NodeId>>,
     /// Traffic and drop counters (`dvpn metrics`).
     pub metrics: crate::metrics::Metrics,
     /// Packets sent with a TTL within the hop limit (traceroute probes), by probe id: what an
@@ -358,6 +361,8 @@ impl Node {
             kill: parking_lot::Mutex::new((false, false)),
             candidates: parking_lot::Mutex::new(HashMap::new()),
             last_peer_sync: parking_lot::Mutex::new(HashMap::new()),
+            record_rounds: Default::default(),
+            lsa_rounds: Default::default(),
         })
     }
 
@@ -823,15 +828,15 @@ impl Node {
         let Some(msg) = SyncMsg::decode(body) else {
             return self.penalize(peer, 10, "record");
         };
-        if let SyncMsg::Records { records } = &msg {
-            let bad = records.iter().filter(|r| r.open().map_or(true, |e| e.group != self.group.id)).count();
-            self.penalize(peer, 5 * bad as u32, "record");
-        }
-        let (replies, changed) = msg.handle(&self.group.store, |g| *g == self.group.id);
-        for r in replies {
+        let h = {
+            let mut rounds = self.record_rounds.lock();
+            msg.handle_from(&self.group.store, |g| *g == self.group.id, &mut rounds, peer)
+        };
+        self.penalize(peer, 5 * h.bad as u32, "record");
+        for r in h.replies {
             self.send_kind(&peer, KIND_STATE, &r.encode()).await;
         }
-        self.apply(&changed);
+        self.apply(&h.changed);
     }
 
     pub fn set_api_sink(&self, tx: mpsc::Sender<ApiPacket>) {
@@ -1941,7 +1946,8 @@ impl Node {
         };
         match msg {
             RoutingMsg::Summary(theirs) => {
-                let (give, want) = self.lsdb.lock().diff(&theirs);
+                let answer = self.lsa_rounds.lock().chunk(peer, &theirs, crate::router::LSA_SUMMARY_CHUNK);
+                let (give, want) = self.lsdb.lock().answer(&answer);
                 for m in RoutingMsg::lsas(give) {
                     self.send_kind(&peer, KIND_ROUTING, &m.encode()).await;
                 }
@@ -1961,6 +1967,12 @@ impl Node {
                 let me = self.storage.self_id();
                 let mut bad = 0;
                 let mut opened: Vec<(Lsa, LsaBody)> = Vec::new();
+                // the ones we have (most of them, as neighbours send what they think we lack)
+                // need no signature check: `insert_opened` would find them Known
+                let lsas: Vec<Lsa> = {
+                    let db = self.lsdb.lock();
+                    lsas.into_iter().filter(|l| l.peek().is_none_or(|b| !db.stale(&b.origin, b.seq))).collect()
+                };
                 for l in lsas {
                     match l.open() {
                         // our own LSA comes back from neighbours: ignore older copies of it

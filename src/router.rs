@@ -65,12 +65,18 @@ impl Lsa {
     }
 
     pub fn open(&self) -> Option<LsaBody> {
+        let b = self.peek()?;
+        b.origin.verifying_key().verify_strict(&[LSA_CTX, &self.payload].concat(), &self.sig).ok()?;
+        (b.neighbors.len() <= MAX_LSA_NEIGHBORS).then_some(b)
+    }
+
+    /// What the LSA says, without checking the signature: only to skip ones that are not newer
+    /// than what we have (`Lsdb::stale`), which `open` would refuse anyway.
+    pub fn peek(&self) -> Option<LsaBody> {
         if self.payload.len() > 1400 {
             return None;
         }
-        let b: LsaBody = postcard::from_bytes(&self.payload).ok()?;
-        b.origin.verifying_key().verify_strict(&[LSA_CTX, &self.payload].concat(), &self.sig).ok()?;
-        (b.neighbors.len() <= MAX_LSA_NEIGHBORS).then_some(b)
+        postcard::from_bytes(&self.payload).ok()
     }
 }
 
@@ -161,6 +167,29 @@ impl Lsdb {
         self.entries.iter().map(|(o, (b, _, _))| (*o, b.seq)).collect()
     }
 
+    /// Whether an LSA of `origin` with `seq` is not newer than ours: nothing to verify.
+    pub fn stale(&self, origin: &NodeId, seq: u64) -> bool {
+        self.entries.get(origin).is_some_and(|(b, _, _)| b.seq >= seq)
+    }
+
+    /// Our LSAs that `answer` (to a chunk of the other side's summary) gives, and the origins of
+    /// the chunk it has newer or we lack.
+    pub fn answer(&self, answer: &crate::rounds::Answer<NodeId>) -> (Vec<Lsa>, Vec<NodeId>) {
+        let give = self
+            .entries
+            .iter()
+            .filter(|(o, (b, _, _))| answer.gives(o, b.seq))
+            .map(|(_, (_, l, _))| l.clone())
+            .collect();
+        let want = answer
+            .chunk()
+            .iter()
+            .filter(|(o, s)| self.entries.get(o).is_none_or(|(b, _, _)| b.seq < **s))
+            .map(|(o, _)| *o)
+            .collect();
+        (give, want)
+    }
+
     /// The LSAs the other side lacks or has older, and the origins it has newer.
     pub fn diff(&self, theirs: &[(NodeId, u64)]) -> (Vec<Lsa>, Vec<NodeId>) {
         let theirs: HashMap<NodeId, u64> = theirs.iter().copied().collect();
@@ -190,6 +219,9 @@ impl Lsdb {
         self.entries.values().map(|(b, _, _)| b)
     }
 }
+
+/// LSA summaries are sent in chunks of this many origins.
+pub const LSA_SUMMARY_CHUNK: usize = 30;
 
 /// Routing messages between neighbours (kind ROUTING).
 #[derive(Debug, Serialize, Deserialize)]
@@ -228,11 +260,7 @@ impl RoutingMsg {
     }
 
     pub fn summaries(lsdb: &Lsdb) -> Vec<RoutingMsg> {
-        let s = lsdb.summary();
-        if s.is_empty() {
-            return vec![RoutingMsg::Summary(s)];
-        }
-        s.chunks(30).map(|c| RoutingMsg::Summary(c.to_vec())).collect()
+        crate::rounds::chunks(&lsdb.summary(), LSA_SUMMARY_CHUNK).into_iter().map(RoutingMsg::Summary).collect()
     }
 }
 

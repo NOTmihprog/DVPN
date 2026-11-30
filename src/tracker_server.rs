@@ -100,6 +100,8 @@ pub struct Server {
     /// Group records (revocations, issued certificates, psk epochs), replicated from members;
     /// memory only, members push them again after a restart.
     store: StateStore,
+    /// Members' record summaries, put together from their chunks.
+    rounds: crate::state::SummaryRounds<NodeId>,
     /// Join key -> the first node that enrolled with it, by group: an invite works for one node
     /// only.
     joins: Admitted,
@@ -121,6 +123,7 @@ impl Server {
             last_ts: HashMap::new(),
             groups: HashMap::new(),
             store: StateStore::memory(),
+            rounds: Default::default(),
             joins: Admitted::default(),
             idle: HashMap::new(),
             hs_total: Bucket::new(HS_TOTAL.1, Instant::now()),
@@ -378,8 +381,9 @@ impl Server {
         let Some(groups) = self.clients.get(&node).map(|c| c.certs.keys().copied().collect::<HashSet<_>>()) else {
             return;
         };
-        let (replies, changed) = msg.handle(&self.store, |g| groups.contains(g));
-        for r in replies {
+        let h = msg.handle_from(&self.store, |g| groups.contains(g), &mut self.rounds, node);
+        let changed = h.changed;
+        for r in h.replies {
             self.send(out, &node, &TrackerMsg::Sync(r));
         }
         let mut by_group: HashMap<GroupId, Vec<Entry>> = HashMap::new();

@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::group::{Cert, GroupId, GroupSecret};
 use crate::identity::{Identity, NodeId};
+use crate::rounds::Rounds;
 
 pub type RecordKey = [u8; 16];
 
@@ -359,9 +360,16 @@ struct Inner {
 }
 
 impl Inner {
-    /// LWW insert of a verified record; returns the entry if it changed the state.
-    fn insert(&mut self, record: Record, now: u64) -> Result<Option<Entry>, RecordError> {
-        let e = record.open()?;
+    /// Whether exactly this record is stored: nothing to verify or insert. Decoding without the
+    /// signature check only finds the place to compare at; equal bytes were verified before.
+    fn has(&self, record: &Record) -> bool {
+        let Ok(e) = postcard::from_bytes::<Entry>(&record.payload) else { return false };
+        self.groups.get(&e.group).and_then(|r| r.get(&record_key(&e.group, &e.id))).is_some_and(|s| s.record == *record)
+    }
+
+    /// LWW insert of a record `e` that `record.open()` gave; returns the entry if it changed the
+    /// state.
+    fn insert(&mut self, record: Record, e: Entry, now: u64) -> Result<Option<Entry>, RecordError> {
         // with a clock that is certainly wrong (1970 before NTP) everything looks "future"
         if crate::clock::trusted() && e.ts > now + MAX_CLOCK_SKEW_MS {
             return Err(RecordError::FromTheFuture);
@@ -436,19 +444,53 @@ impl StateStore {
         s
     }
 
-    /// Inserts verified records; returns the entries that changed the state.
+    /// Verifies and inserts records; returns the entries that changed the state.
     pub fn insert(&self, records: impl IntoIterator<Item = Record>) -> Vec<Entry> {
+        self.insert_allowed(records, |_| true).0
+    }
+
+    /// Like `insert`, for records of `allowed` groups only; also returns how many records were
+    /// bad (signature, encoding, or a group that is not allowed). Records we have already cost
+    /// no signature check, the others are checked once, without holding the store.
+    fn insert_allowed(
+        &self,
+        records: impl IntoIterator<Item = Record>,
+        allowed: impl Fn(&GroupId) -> bool,
+    ) -> (Vec<Entry>, usize) {
+        let fresh: Vec<Record> = {
+            let inner = self.inner.lock();
+            records.into_iter().filter(|r| !inner.has(r)).collect()
+        };
+        let mut bad = 0;
+        let opened: Vec<(Record, Entry)> = fresh
+            .into_iter()
+            .filter_map(|r| match r.open() {
+                Ok(e) if allowed(&e.group) => Some((r, e)),
+                Ok(_) => {
+                    bad += 1;
+                    None
+                }
+                Err(e) => {
+                    bad += 1;
+                    log::debug!("State | record refused: {e}");
+                    None
+                }
+            })
+            .collect();
+        if opened.is_empty() {
+            return (Vec::new(), bad);
+        }
         let now = now_ms();
         let mut inner = self.inner.lock();
         let mut changed = Vec::new();
-        for r in records {
-            match inner.insert(r, now) {
+        for (r, e) in opened {
+            match inner.insert(r, e, now) {
                 Ok(Some(e)) => changed.push(e),
                 Ok(None) => {}
                 Err(e) => log::debug!("State | record refused: {e}"),
             }
         }
-        changed
+        (changed, bad)
     }
 
     /// Picks up records written to the file by another process (the CLI), merging them in.
@@ -678,6 +720,21 @@ impl StateStore {
         (give, want)
     }
 
+    /// Our records of `group` that `answer` (to a chunk of the other side's summary) gives.
+    fn give(&self, group: &GroupId, answer: &crate::rounds::Answer<RecordKey>) -> Vec<Record> {
+        let inner = self.inner.lock();
+        let Some(ours) = inner.groups.get(group) else { return Vec::new() };
+        ours.iter().filter(|(k, s)| answer.gives(k, s.entry.ts)).map(|(_, s)| s.record.clone()).collect()
+    }
+
+    /// The keys of a summary chunk that the other side has newer or we lack.
+    fn want(&self, group: &GroupId, chunk: &HashMap<RecordKey, u64>) -> Vec<RecordKey> {
+        let inner = self.inner.lock();
+        let empty = HashMap::new();
+        let ours = inner.groups.get(group).unwrap_or(&empty);
+        chunk.iter().filter(|(k, t)| ours.get(*k).is_none_or(|s| s.entry.ts < **t)).map(|(k, _)| *k).collect()
+    }
+
     pub fn get(&self, group: &GroupId, keys: &[RecordKey]) -> Vec<Record> {
         let inner = self.inner.lock();
         let Some(r) = inner.groups.get(group) else { return Vec::new() };
@@ -715,10 +772,10 @@ impl SyncMsg {
     /// side sends us everything it has).
     pub fn summaries(store: &StateStore, group: &GroupId) -> Vec<SyncMsg> {
         let items = store.summary(group);
-        if items.is_empty() {
-            return vec![SyncMsg::Summary { group: *group, items }];
-        }
-        items.chunks(SUMMARY_CHUNK).map(|c| SyncMsg::Summary { group: *group, items: c.to_vec() }).collect()
+        crate::rounds::chunks(&items, SUMMARY_CHUNK)
+            .into_iter()
+            .map(|items| SyncMsg::Summary { group: *group, items })
+            .collect()
     }
 
     /// `records` packed into messages of about one datagram each.
@@ -740,27 +797,51 @@ impl SyncMsg {
         out
     }
 
-    /// Handles a message from the other side. `allowed` says which groups may be synced with it
-    /// (groups it is a verified member of, and that we are in). Returns the replies and the
-    /// entries that changed our state.
+    /// `handle` for a message of a peer that is not followed between messages: each summary
+    /// chunk counts as a whole summary (tests, and a side that is never sent summaries).
     pub fn handle(self, store: &StateStore, allowed: impl Fn(&GroupId) -> bool) -> (Vec<SyncMsg>, Vec<Entry>) {
+        let h = self.handle_from(store, allowed, &mut Rounds::default(), ());
+        (h.replies, h.changed)
+    }
+
+    /// Handles a message from the other side, `peer`. `allowed` says which groups may be synced
+    /// with it (groups it is a verified member of, and that we are in); `rounds` puts the chunks
+    /// of its summaries together (see `rounds`).
+    pub fn handle_from<P: std::hash::Hash + Eq + Clone>(
+        self,
+        store: &StateStore,
+        allowed: impl Fn(&GroupId) -> bool,
+        rounds: &mut SummaryRounds<P>,
+        peer: P,
+    ) -> Handled {
+        let mut h = Handled::default();
         match self {
             SyncMsg::Summary { group, items } if allowed(&group) => {
-                let (give, want) = store.diff(&group, &items);
-                let mut out = Self::records(give);
-                for c in want.chunks(SUMMARY_CHUNK) {
-                    out.push(SyncMsg::Want { group, keys: c.to_vec() });
+                let answer = rounds.chunk((peer, group), &items, SUMMARY_CHUNK);
+                h.replies = Self::records(store.give(&group, &answer));
+                for c in store.want(&group, answer.chunk()).chunks(SUMMARY_CHUNK) {
+                    h.replies.push(SyncMsg::Want { group, keys: c.to_vec() });
                 }
-                (out, Vec::new())
             }
-            SyncMsg::Want { group, keys } if allowed(&group) => (Self::records(store.get(&group, &keys)), Vec::new()),
-            SyncMsg::Records { records } => {
-                let ok = records.into_iter().filter(|r| r.open().is_ok_and(|e| allowed(&e.group)));
-                (Vec::new(), store.insert(ok))
-            }
-            _ => (Vec::new(), Vec::new()),
+            SyncMsg::Want { group, keys } if allowed(&group) => h.replies = Self::records(store.get(&group, &keys)),
+            SyncMsg::Records { records } => (h.changed, h.bad) = store.insert_allowed(records, allowed),
+            _ => {}
         }
+        h
     }
+}
+
+/// Summary rounds of the peers a store syncs with, by (peer, group).
+pub type SummaryRounds<P> = Rounds<(P, GroupId), RecordKey>;
+
+/// What handling a sync message came to.
+#[derive(Default)]
+pub struct Handled {
+    pub replies: Vec<SyncMsg>,
+    /// Entries that changed our state.
+    pub changed: Vec<Entry>,
+    /// Records that failed the check or belong to a group that is not allowed.
+    pub bad: usize,
 }
 
 #[cfg(test)]
@@ -850,6 +931,76 @@ mod tests {
         // nothing left to exchange
         let (give, want) = a.diff(&g.id(), &b.summary(&g.id()));
         assert!(give.is_empty() && want.is_empty());
+    }
+
+    /// Records `answering` sends for `asking`'s summary, chunk by chunk, as one peer.
+    fn given(asking: &StateStore, answering: &StateStore, group: &GroupId) -> usize {
+        let mut rounds = SummaryRounds::default();
+        let mut n = 0;
+        for m in SyncMsg::summaries(asking, group) {
+            for r in m.handle_from(answering, |_| true, &mut rounds, 1u8).replies {
+                if let SyncMsg::Records { records } = r {
+                    n += records.len();
+                }
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn chunked_summary_is_not_answered_chunk_by_chunk() {
+        let g = GroupSecret::generate();
+        // several chunks, and an even split (its short chunk is a repeat of the last item)
+        for count in [3 * SUMMARY_CHUNK + 7, 4 * SUMMARY_CHUNK] {
+            let (a, b) = (StateStore::memory(), StateStore::memory());
+            for _ in 0..count {
+                a.add(&g, Body::Revoke { key: Identity::generate().id() }, false).unwrap();
+            }
+            let all = a.get(&g.id(), &a.summary(&g.id()).iter().map(|(k, _)| *k).collect::<Vec<_>>());
+            b.insert(all.clone());
+            // v4.7.0 answered every chunk with all the records not in it
+            assert_eq!(given(&b, &a, &g.id()), 0, "{count} equal records");
+            // two missing at b, one older there: just those three
+            let c = StateStore::memory();
+            c.insert(all[2..].to_vec());
+            let e = a.add(&g, Body::Revoke { key: Identity::generate().id() }, true).unwrap();
+            c.insert(a.get(&g.id(), &[record_key(&g.id(), &e.id)]));
+            a.add(
+                &g,
+                Body::Revoke {
+                    key: match e.body {
+                        Body::Revoke { key } => key,
+                        _ => unreachable!(),
+                    },
+                },
+                false,
+            )
+            .unwrap();
+            assert_eq!(given(&c, &a, &g.id()), 3, "{count} records");
+        }
+    }
+
+    #[test]
+    fn known_records_are_not_checked_again() {
+        let g = GroupSecret::generate();
+        let (a, b) = (StateStore::memory(), StateStore::memory());
+        a.add(&g, Body::Revoke { key: Identity::generate().id() }, false).unwrap();
+        let records = a.get(&g.id(), &a.summary(&g.id()).iter().map(|(k, _)| *k).collect::<Vec<_>>());
+        let h =
+            SyncMsg::Records { records: records.clone() }.handle_from(&b, |_| true, &mut SummaryRounds::default(), ());
+        assert_eq!((h.changed.len(), h.bad), (1, 0));
+        let h =
+            SyncMsg::Records { records: records.clone() }.handle_from(&b, |_| true, &mut SummaryRounds::default(), ());
+        assert_eq!((h.changed.len(), h.bad), (0, 0));
+        // same payload, another signature: not the stored record, so it is checked (and fails)
+        let mut forged = records[0].clone();
+        forged.sig = GroupSecret::generate().sign(&signed_message(&forged.payload));
+        let h = SyncMsg::Records { records: vec![forged] }.handle_from(&b, |_| true, &mut SummaryRounds::default(), ());
+        assert_eq!((h.changed.len(), h.bad), (0, 1));
+        // a group the other side is not in counts as bad
+        let c = StateStore::memory();
+        let h = SyncMsg::Records { records }.handle_from(&c, |_| false, &mut SummaryRounds::default(), ());
+        assert_eq!((h.changed.len(), h.bad), (0, 1));
     }
 
     #[test]

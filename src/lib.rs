@@ -32,6 +32,7 @@ pub mod rawfw;
 #[cfg(target_os = "linux")]
 pub mod rawip;
 pub mod replay;
+pub mod rounds;
 pub mod router;
 pub mod run;
 pub mod state;
